@@ -2,17 +2,20 @@
 
 This plan implements the project defined in `README.md` (SSOT). Do not duplicate requirements here.
 
-> **Status (2026-12-12):** Implemented through v0.3.0. Mouse, media keys, control PIN, OTA,
-> soft-keyboard text input and desktop pointer capture are included.
+> **Status (2026-12-12):** Implemented through v0.4.0. Mouse, media keys, control PIN, OTA,
+> soft-keyboard text input, desktop pointer capture, and USB/BLE dual HID output are included.
 > The planned WebSocket transport was replaced by HTTP POST JSON (see §4). Both PlatformIO
 > environments build; on-hardware validation remains pending (no board attached during development).
 
 ## 0) Actual stack
-- **PlatformIO + Arduino-ESP32 3.x (ESP32-S3)**
+- **PlatformIO + Arduino-ESP32 4.x (ESP32-S3)**
 - **USB:** native USB-OTG composite HID: `USBHIDKeyboard` + `USBHIDMouse` + `USBHIDConsumerControl`
+- **Bluetooth:** BLE HID over GATT (HOGP) composite device via Arduino-ESP32 `BLE`/`BLEHIDDevice`
+  (keyboard + 5-button mouse + consumer); Just Works pairing + bonding + LE Secure Connections
+- **Output routing:** `HidOutput` (Both/USB-only/BLE-only) persisted with `Preferences`
 - **Web server:** Arduino-ESP32 `WebServer` (synchronous, sufficient for a single controller)
 - **Transport:** HTTP POST JSON endpoints (no WebSocket), heartbeat via periodic claim
-- **Config/storage:** `Preferences` (NVS) for Wi-Fi credentials
+- **Config/storage:** `Preferences` (NVS) for Wi-Fi credentials and output route
 - **Wi-Fi:** AP fallback + STA retry
 - **mDNS:** `ESPmDNS` (`esp32-kb.local`)
 - **OTA:** `ArduinoOTA` on STA (`:3232`)
@@ -23,16 +26,18 @@ This plan implements the project defined in `README.md` (SSOT). Do not duplicate
 ```text
 src/
   main.cpp                 # boot, OTA wiring, status logging
-  hid_devices.cpp          # owns composite HID instances (construction order matters)
-  hid_keyboard.cpp         # US map, browser code -> HID, press/release/release_all
-  hid_mouse.cpp            # relative move (report chunking), buttons, wheel/pan
-  hid_media.cpp            # consumer-page map + press/release
-  input_controller.cpp     # single-client lock, validation, release-all safety
+  ble_hid.cpp              # BLE HOGP device, report map, advertising/connect state
+  hid_output.cpp           # output route (Both/USB/BLE) + NVS persistence
+  hid_devices.cpp          # owns composite USB HID instances (construction order matters)
+  hid_keyboard.cpp         # US map, browser code -> HID, USB/BLE fan-out, press/release/release_all
+  hid_mouse.cpp            # relative move (report chunking), buttons, wheel/pan, USB/BLE fan-out
+  hid_media.cpp            # consumer-page map + press/release, USB/BLE fan-out
+  input_controller.cpp     # single-client lock, validation, output mode, release-all safety
   web_app.cpp              # HTTP routes, PIN gate, JSON handlers
   wifi_portal.cpp          # AP config mode, STA connect/retry/fallback, NVS creds
   status.cpp
 include/
-  config.h                 # constants (AP creds, PIN, OTA, timeouts)
+  config.h                 # constants (AP creds, PIN, OTA, BLE name, output mode, timeouts)
   web_ui.h                 # embedded single-page UI
 ```
 
@@ -55,6 +60,8 @@ Design rules (kept):
 - `GET /` -> single-page UI (open)
 - `GET /api/status` -> status snapshot (open, no control capability)
 - `POST /api/wifi` -> `{ssid, password}` (PIN)
+- `POST /api/output` -> `{mode:"both"|"usb"|"ble"}` selects the output route; releases all inputs
+  before applying and persists the choice in NVS (PIN)
 - `POST /api/ws/claim` -> `{clientId}`; also used as heartbeat refresh (PIN)
 - `POST /api/ws/release` -> `{clientId}` (PIN)
 - `POST /api/ws/release_all` -> `{clientId, reason}` (PIN)
@@ -73,8 +80,10 @@ by default, so `WebApp::begin` registers `X-Control-Pin` via `collectHeaders()`;
 request looks header-less and fails with `pin_required`.
 
 ### UI sections
-- **Status:** Wi-Fi mode/SSID/IP, controller, HID, mouse, media, device info (chip/uptime/heap/OTA)
+- **Status:** Wi-Fi mode/SSID/IP, controller, USB HID, Bluetooth, mouse, media, device info
+  (chip/uptime/heap/OTA/BLE)
 - **Wi-Fi config form** (PIN required)
+- **Output Route** selector: Both (default) / USB only / Bluetooth only (PIN required)
 - **Control PIN** card (stored in browser localStorage)
 - **Click-to-capture box** with a transparent text sink: physical key codes via `/api/key`,
   IME/soft-keyboard text via `/api/text`
@@ -113,8 +122,8 @@ Request bodies (client -> ESP32):
 
 Responses: `{"ok":true,...}` on success; `{"ok":false,"error":"<code>"}` otherwise.
 Error codes include `pin_required`, `bad_pin`, `busy`, `bad_client_id`, `unsupported_code`,
-`bad_key_event`, `bad_mouse_button`, `bad_mouse_action`, `hid_not_ready`, `not_ready`,
-`empty_text`, `text_too_long`.
+`bad_key_event`, `bad_mouse_button`, `bad_mouse_action`, `bad_output_mode`, `hid_not_ready`,
+`not_ready`, `empty_text`, `text_too_long`.
 
 Validation rules:
 - Declared `clientId` min length 8; only the claiming client may send input (`busy` otherwise).
@@ -130,7 +139,11 @@ Validation rules:
 - Media: `KeyboardEvent.code` -> USB consumer usage (volume/mute, transport, browser/launcher,
   brightness, sleep). One consumer usage at a time.
 - Mouse: relative X/Y/wheel/pan, 5 buttons (left/right/middle/back/forward), press/hold/click.
+- BLE reports: Report ID 1 keyboard (modifiers + reserved + 6 keys), Report ID 2 mouse (5 buttons +
+  X/Y/wheel), Report ID 3 consumer (16-bit usage array). Pan is USB-only.
 - Pressed state tracked per device; `releaseAllInputs()` releases keyboard, mouse and media.
+- One mapping/pressed-state implementation fans out to USB and/or BLE; an action succeeds if any
+  enabled transport accepts it. BLE-only input requires a connected host.
 
 ## 6) Wi-Fi config & persistence
 - NVS keys: `wifi_ssid`, `wifi_pass`.
@@ -143,7 +156,9 @@ Validation rules:
 ## 7) Safety / reliability
 - Single controller lock; heartbeat/presence timeout; stale takeover after 15s.
 - `release_all` on: explicit request, capture blur, page hidden/unload, window blur,
-  controller timeout, controller release, OTA start.
+  controller timeout, controller release, output-route switch, BLE disconnect, OTA start.
+- BLE links are re-advertised automatically after disconnect; local pressed state is cleared so a
+  reconnect cannot leave a key held on the host.
 - `reset_all` (Reset Session / Factory Reset) always releases every HID input and drops any
   controller claim; Factory Reset clears the `kbwifi` NVS namespace and restarts to AP mode.
 - Reject second controller with explicit `busy`.
@@ -156,10 +171,12 @@ Validation rules:
 3. Android OTG test.
 4. Wi-Fi STA + page over HTTP; mDNS.
 5. Controller claim + key/mouse/media capture; status.
-6. AP config mode + NVS save/reconnect.
-7. Disconnect safety (blur/tab close/timeout).
-8. OTA update once STA is connected.
-9. Cross-OS validation.
+6. Bluetooth: pair on each OS, verify keyboard/mouse/scroll/media, disconnect/reconnect.
+7. Output-route switching (Both/USB/BLE) and coexistence (USB + BLE at once).
+8. AP config mode + NVS save/reconnect.
+9. Disconnect safety (blur/tab close/timeout/BLE drop).
+10. OTA update once STA is connected.
+11. Cross-OS validation.
 
 ## 9) Acceptance tests
 Code paths implemented; hardware checks still to be performed:
@@ -174,6 +191,10 @@ Code paths implemented; hardware checks still to be performed:
 - [ ] Desktop pad captures the pointer and moves smoothly without an edge; `Esc` releases
 - [ ] Trackpad moves pointer; tap clicks; hold buttons drag; wheel scrolls
 - [ ] Media buttons and real media keys change volume/playback
+- [ ] BLE pairs as `ESP32 KB Bridge` on Windows/Linux/Android/iOS/macOS and sends keyboard/mouse/media
+- [ ] Output route switches between Both/USB only/Bluetooth only and persists across reboot
+- [ ] USB and BLE can both receive input in Both mode
+- [ ] BLE disconnect releases held inputs; reconnect works without stuck keys
 - [ ] Second browser client is rejected as busy
 - [ ] Blur/tab close/timeout releases keys, mouse buttons and media keys
 - [ ] Requests without/wrong PIN get `401`
@@ -183,7 +204,9 @@ Code paths implemented; hardware checks still to be performed:
 ## 10) Known limitations
 - Browser/OS may intercept some shortcuts before page capture.
 - US layout mapping only in v1 (no remapping UI).
-- Relative mouse only (no absolute positioning/touch mapping).
+- Relative mouse only (no absolute positioning/touch mapping). BLE mouse has no horizontal pan.
+- BLE pairing uses Just Works (no passkey) with bonding; anyone in radio range can attempt pairing.
+- BLE and Wi-Fi share the radio; heavy traffic may add latency to either.
 - Soft-keyboard input is ASCII-only on a US layout; IME composition of non-Latin scripts is skipped.
 - Pointer Lock depends on browser support; blocked environments fall back to hold-and-drag.
   The device serves plain HTTP, so browser policy for non-secure origins applies.

@@ -8,10 +8,16 @@
 #include "hid_mouse.h"
 #include "status.h"
 
+class HidOutput;
+
 class InputController {
 public:
-  void begin(HidKeyboard &hid, HidMouse &mouse, HidMedia &media, StatusState &status);
+  void begin(HidKeyboard &hid, HidMouse &mouse, HidMedia &media, StatusState &status,
+             HidOutput &output);
   void loop();
+  // Releases every pressed input before switching the output transport, so a
+  // key that only reached USB or BLE does not stay down on the host.
+  bool setOutputMode(Config::OutputMode mode, String &errorCode);
   bool claimClient(const String &clientId, String &errorCode);
   bool releaseClient(const String &clientId);
   bool isController(const String &clientId) const;
@@ -35,6 +41,7 @@ private:
   HidMouse *mouse_ = nullptr;
   HidMedia *media_ = nullptr;
   StatusState *status_ = nullptr;
+  HidOutput *output_ = nullptr;
   bool hasController_ = false;
   String controllerId_;
   uint32_t lastSeenMs_ = 0;

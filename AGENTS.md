@@ -6,7 +6,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Purpose
 
-This repo is an ESP32-S3 USB HID bridge (keyboard + mouse + media) controlled by a web UI over Wi-Fi. Changes should be small, safe, and easy to verify on real hardware.
+This repo is an ESP32-S3 USB/Bluetooth HID bridge (keyboard + mouse + media) controlled by a web UI over Wi-Fi. Changes should be small, safe, and easy to verify on real hardware.
 
 ## Read first
 
@@ -20,7 +20,9 @@ This repo is an ESP32-S3 USB HID bridge (keyboard + mouse + media) controlled by
 - **Platform:** ESP32-S3 (native USB OTG), PlatformIO + Arduino-ESP32.
 - **Environments:** `esp32-s3-devkitc-1` (UART flash) and `esp32-s3-ota` (OTA upload).
 - **USB mode:** HID-only (`ARDUINO_USB_CDC_ON_BOOT=0`); native port is for HID, UART port for flashing/logs.
-- **Transport:** plain HTTP JSON on a trusted LAN (no TLS, no WebSocket).
+- **Bluetooth output:** BLE HID over GATT (HOGP), composite keyboard + mouse + media; Just Works + bonding, name `Config::BLE_DEVICE_NAME`.
+- **Output routing:** `Both` (default) / `USB only` / `Bluetooth only`, persisted in NVS; one mapping/state model fans out to both transports.
+- **Transport:** plain HTTP JSON on a trusted LAN (no TLS, no WebSocket), plus BLE HID for output.
 - **Auth:** soft control PIN via `X-Control-Pin` on mutating endpoints.
 - **UI:** single embedded page in `include/web_ui.h` (HTML/CSS/JS string), served by firmware.
 
@@ -40,11 +42,13 @@ include/             Public headers, config, embedded web UI
 src/                 Firmware implementation
   main.cpp           Boot/wiring/loop, OTA hooks
   web_app.cpp        HTTP handlers + PIN gate + JSON responses
-  input_controller.cpp  Single-controller claim/validation/action dispatch
-  hid_keyboard.cpp   Browser code/ASCII -> HID keyboard reports
-  hid_mouse.cpp      Relative mouse movement/buttons/wheel
-  hid_media.cpp      Consumer/media key mapping
-  hid_devices.cpp    Composite HID device instances (construction order matters)
+  input_controller.cpp  Single-controller claim/validation/action dispatch + output mode
+  ble_hid.cpp        BLE HOGP device, composite report map, advertising/connect state
+  hid_output.cpp     Output route (Both/USB/BLE) + NVS persistence
+  hid_keyboard.cpp   Browser code/ASCII -> HID keyboard reports (USB and/or BLE)
+  hid_mouse.cpp      Relative mouse movement/buttons/wheel (USB and/or BLE)
+  hid_media.cpp      Consumer/media key mapping (USB and/or BLE)
+  hid_devices.cpp    Composite USB HID device instances (construction order matters)
   wifi_portal.cpp    AP/STA transitions, NVS credentials, mDNS
 platformio.ini       Build envs and board/build flags
 ```
@@ -55,7 +59,8 @@ Keep responsibilities separated; do not blur layers.
 
 - **`web_app` (transport layer):** parse/validate HTTP input, enforce PIN, return JSON errors. No HID logic here.
 - **`input_controller` (domain/control layer):** owns the single-controller session, heartbeat/claim rules, input validation, and calls HID devices. No HTTP/Wi-Fi details here.
-- **`hid_*` (device layer):** HID mappings and report behavior only. No web/Wi-Fi knowledge.
+- **`hid_*` (device layer):** HID mappings and report behavior only. No web/Wi-Fi knowledge. One mapping/pressed-state model; `hid_output` decides whether USB and/or BLE receive a report.
+- **`ble_hid` (output backend):** BLE stack, GATT/HOGP setup, advertising, connection flags, report notifications. No browser/HTTP logic.
 - **`wifi_portal` (connectivity layer):** Wi-Fi mode transitions, NVS credentials, reconnect/fallback, mDNS. No input/HID logic.
 - **`status`/`config`:** shared state and constants. Prefer adding config values to `config.h` instead of scattering literals.
 - **`web_ui.h` (frontend):** browser capture/UI only. Keep it consistent with API contracts and error codes.
@@ -67,7 +72,7 @@ When adding a feature, follow the existing path: UI/API contract -> `web_app` ro
 - **DRY (always):** do not duplicate logic, mappings, protocol strings, validation rules, or defaults. Reuse existing helpers/constants; centralize shared behavior. If the same rule appears twice, extract or reference a single source of truth.
 - **KISS:** prefer the smallest correct change. This is a single-user embedded prototype.
 - **Consistency:** match existing naming, formatting, file layout, and error-code style (`{"ok":false,"error":"..."}`).
-- **Safety first:** never leave keys/buttons stuck. Preserve/reuse release-all paths for blur, page hide, disconnect/timeout, reset, and OTA start.
+- **Safety first:** never leave keys/buttons stuck. Preserve/reuse release-all paths for blur, page hide, BLE disconnect, output-route switch, timeout, reset, and OTA start.
 - **Validate inputs:** check client/session ownership, required fields, supported codes/actions, and size/range limits before acting.
 - **No secrets in logs:** do not log Wi-Fi passwords, PINs, OTA passwords, or raw typed text content.
 - **Embedded constraints:** avoid blocking the main loop; keep handlers short; be mindful of RAM/flash and ESP32 single-core/network timing.
@@ -106,13 +111,20 @@ When changing the web UI (`include/web_ui.h`):
 - for touch/IME changes, verify Android soft-keyboard opens and typed text reaches `/api/text`;
 - for mouse changes, verify desktop pointer capture/`Esc` release and the touch fallback.
 
+BLE changes are hardware/OS dependent:
+
+- pair `ESP32 KB Bridge` on at least one OS and verify keyboard, mouse, scroll, and media;
+- verify disconnect/reconnect does not leave stuck inputs;
+- verify output-route switching (Both/USB only/Bluetooth only) and that the choice persists;
+- verify USB HID still works in `Both` mode.
+
 CI (`.github/workflows/build.yml`) runs `pio run` on push/PR; it does not prove on-device HID behavior.
 
 ## Change checklist
 
 - [ ] Change is scoped and follows existing module boundaries.
 - [ ] No duplicated logic/constants/protocol strings (DRY).
-- [ ] Input validation and release-all safety paths still work.
+- [ ] Input validation and release-all safety paths still work (including BLE disconnect and route switches).
 - [ ] `config.h` version bumped when firmware behavior changes.
 - [ ] Docs/changelog updated when user-visible behavior changes.
 - [ ] `pio run` passed (or failure explained).

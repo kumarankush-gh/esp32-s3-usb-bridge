@@ -28,7 +28,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     .bad { color: var(--bad); font-weight: 600; }
     .warn { color: var(--warn); font-weight: 600; }
     label { display:block; font-size:.85rem; color:var(--muted); margin:8px 0 4px; }
-    input { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid var(--line); background:transparent; color:inherit; }
+    input, select { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid var(--line); background:transparent; color:inherit; }
     input[type="range"] { padding:0; }
     button { padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:#2b66f6; color:white; cursor:pointer; font-weight:600; }
     button.secondary { background:transparent; color:inherit; }
@@ -53,8 +53,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 </head>
 <body>
   <div class="wrap">
-    <h1>ESP32-S3 USB Keyboard Bridge</h1>
-    <div class="sub">Connect this ESP32 to the target device's <b>native USB-OTG</b> port. Open this page on the same Wi-Fi, then use the keyboard capture box and/or the mouse pad.</div>
+    <h1>ESP32-S3 Keyboard Bridge</h1>
+    <div class="sub">Send input from this page to the target device over <b>USB</b>, <b>Bluetooth</b>, or both. For USB, connect the ESP32 to the target's <b>native USB-OTG</b> port. Open this page on the same Wi-Fi, then use the keyboard capture box and/or the mouse pad.</div>
 
     <div class="grid">
       <div class="card">
@@ -64,6 +64,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
           <div class="pill"><span class="k">Wi-Fi / IP</span><span id="wifi">-</span></div>
           <div class="pill"><span class="k">Controller</span><span id="ws">-</span></div>
           <div class="pill"><span class="k">USB HID</span><span id="hid">-</span></div>
+          <div class="pill"><span class="k">Bluetooth</span><span id="ble">-</span></div>
           <div class="pill"><span class="k">Mouse</span><span id="mouse">-</span></div>
           <div class="pill"><span class="k">Media Key</span><span id="media">-</span></div>
         </div>
@@ -106,6 +107,19 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
           <span class="small">AP setup: <span class="mono">esp32 keyboard</span> / <span class="mono">ankush007</span></span>
         </div>
         <div id="wifiMsg" class="msg"></div>
+
+        <hr style="border:none;border-top:1px solid var(--line);margin:14px 0;" />
+        <h2>Output Route</h2>
+        <div class="small">Choose where key/mouse/media input is sent. Bluetooth pairs as <span class="mono">ESP32 KB Bridge</span> with no PIN (Just Works). Switching releases all pressed inputs first.</div>
+        <div class="row">
+          <select id="outputMode" style="flex:1; min-width:150px;">
+            <option value="both">Both (USB + Bluetooth)</option>
+            <option value="usb">USB only</option>
+            <option value="ble">Bluetooth only</option>
+          </select>
+          <button id="saveOutputBtn" class="secondary" type="button">Apply</button>
+        </div>
+        <div id="outputMsg" class="msg"></div>
 
         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0;" />
         <h2>Control PIN</h2>
@@ -164,6 +178,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 (() => {
   const $ = (id) => document.getElementById(id);
   const modeEl = $('mode'), wifiEl = $('wifi'), wsEl = $('ws'), hidEl = $('hid');
+  const bleEl = $('ble');
+  const outputModeEl = $('outputMode'), outputMsg = $('outputMsg');
   const mouseEl = $('mouse'), mediaEl = $('media');
   const captureBox = $('captureBox'), captureLabel = $('captureLabel'), captureHint = $('captureHint');
   const kbSink = $('kbSink');
@@ -757,6 +773,28 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     connectWs();
   });
 
+  $('saveOutputBtn').addEventListener('click', async () => {
+    const mode = outputModeEl.value;
+    const label = mode === 'both' ? 'USB + Bluetooth' : (mode === 'usb' ? 'USB only' : 'Bluetooth only');
+    outputMsg.textContent = 'Applying...';
+    outputMsg.className = 'msg warn';
+    try {
+      await postJson('/api/output', { mode });
+      outputMsg.textContent = `Output route: ${label}. All inputs were released.`;
+      outputMsg.className = 'msg ok';
+      clearLocalInputState();
+      log(`Output route -> ${mode}`);
+    } catch (e) {
+      if (pinError(e)) {
+        outputMsg.textContent = 'PIN required or incorrect. Update the PIN and try again.';
+        outputMsg.className = 'msg bad';
+        return;
+      }
+      outputMsg.textContent = 'Apply failed: ' + (e.message || e);
+      outputMsg.className = 'msg bad';
+    }
+  });
+
   // ---------------- Reset ----------------
   function clearLocalInputState() {
     captureActive = false;
@@ -856,6 +894,13 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
         wifiEl.className = msg.wifi?.connected ? 'ok' : 'warn';
         hidEl.textContent = msg.hid?.ready ? 'ready' : 'not ready';
         hidEl.className = msg.hid?.ready ? 'ok' : 'bad';
+        const ble = msg.ble || {};
+        bleEl.textContent = !ble.ready ? 'not ready'
+          : (ble.connected ? 'connected' : (ble.advertising ? 'advertising' : 'idle'));
+        bleEl.className = ble.connected ? 'ok' : (ble.ready ? 'warn' : 'bad');
+        if (document.activeElement !== outputModeEl && msg.output?.mode) {
+          outputModeEl.value = msg.output.mode;
+        }
         const m = msg.mouse || {};
         mouseEl.textContent = (m.ready ? 'ready' : 'not ready') + (m.buttons ? ` (${m.buttons})` : '');
         mouseEl.className = m.ready ? 'ok' : 'bad';
@@ -866,7 +911,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
         if (d.chip) {
           const mins = Math.floor((d.uptimeMs || 0) / 60000);
           $('deviceInfo').textContent =
-            `v${d.version || '?'} | ${d.chip} | up ${mins}m | heap ${Math.round((d.freeHeap || 0) / 1024)} KB | OTA ${msg.ota && msg.ota.ready ? 'ready' : 'off'}`;
+            `v${d.version || '?'} | ${d.chip} | up ${mins}m | heap ${Math.round((d.freeHeap || 0) / 1024)} KB | OTA ${msg.ota && msg.ota.ready ? 'ready' : 'off'} | BLE ${ble.ready ? (ble.connected ? 'connected' : (ble.advertising ? 'advertising' : 'idle')) : 'off'}`;
         }
         if ($('ssid').value.trim() === '' && msg.wifi?.savedSsid) $('ssid').value = msg.wifi.savedSsid;
       }

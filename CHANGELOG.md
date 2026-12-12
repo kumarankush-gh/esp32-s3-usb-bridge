@@ -3,6 +3,30 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-12
+
+### Added
+- Bluetooth HID output (HID over GATT/HOGP): the ESP32-S3 now exposes a composite BLE device with
+  keyboard, 5-button relative mouse, and consumer/media controls. USB HID remains available.
+- 3-way output route: `Both` (default), `USB only`, `Bluetooth only`. The selection is persisted in
+  NVS and exposed as `POST /api/output` (PIN-gated) plus a selector in the web UI.
+- BLE pairing with Just Works + bonding + LE Secure Connections (no passkey yet), device name
+  `ESP32 KB Bridge`.
+- Automatic re-advertising after disconnect, and release-all of pressed inputs when the BLE link
+  drops so hosts cannot keep a stuck key.
+- `/api/status` now reports `output.mode`/`output.usb`/`output.ble` and BLE state
+  (`ready`, `connected`, `advertising`, `name`, `address`); the UI shows a Bluetooth status pill.
+
+### Changed
+- HID keyboard/mouse/media wrappers fan out one mapping/pressed-state model to USB and/or BLE;
+  an action succeeds if any enabled transport accepts it.
+- Switching output route releases all pressed inputs before applying the new route.
+- Firmware version is `0.4.0`.
+
+### Notes
+- BLE mouse reports carry X/Y and vertical wheel; horizontal pan remains USB-only.
+- BLE and Wi-Fi share the radio; both continue to run concurrently.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

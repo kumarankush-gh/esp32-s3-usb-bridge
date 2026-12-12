@@ -2,9 +2,11 @@
 #include <ArduinoOTA.h>
 
 #include "config.h"
+#include "ble_hid.h"
 #include "hid_keyboard.h"
 #include "hid_media.h"
 #include "hid_mouse.h"
+#include "hid_output.h"
 #include "input_controller.h"
 #include "status.h"
 #include "web_app.h"
@@ -12,6 +14,8 @@
 
 namespace {
 StatusState g_status;
+HidOutput g_output;
+BleHid g_ble;
 HidKeyboard g_hid;
 HidMouse g_mouse;
 HidMedia g_media;
@@ -61,28 +65,48 @@ void setup() {
   g_status.wifiMode = WifiModeState::Boot;
   g_status.hidReady = false;
 
+  // Load the persisted output route before HID wrappers start using it.
+  g_output.begin(g_status);
+
   // Order matters: keyboard starts TinyUSB after all HID instances have
   // registered themselves at static-init time.
-  g_hid.begin();
-  g_mouse.begin();
-  g_media.begin();
-  g_status.hidReady = g_hid.isReady();
+  g_hid.begin(g_output, g_ble);
+  g_mouse.begin(g_output, g_ble);
+  g_media.begin(g_output, g_ble);
 
   g_wifi.begin(g_status);
-  g_input.begin(g_hid, g_mouse, g_media, g_status);
-  g_web.begin(g_status, g_wifi, g_hid, g_input);
+
+  // BLE HID is independent of USB; both backends may be active at once.
+  g_ble.begin(g_status);
+  g_ble.setOnDisconnect([]() {
+    // The link is gone, so clear local pressed state and release USB too.
+    // Hosts may otherwise keep a key held after a reconnect.
+    releaseHidInputs();
+    g_status.lastError = "ble_disconnected_release_all";
+    g_status.lastKey = "release_all(ble_disconnect)";
+    g_status.lastKeyMs = millis();
+  });
+  g_status.hidReady = g_hid.isReady();
+
+  g_input.begin(g_hid, g_mouse, g_media, g_status, g_output);
+  g_web.begin(g_status, g_wifi, g_hid, g_input, g_output);
 
   Serial.println();
-  Serial.println("=== ESP32-S3 USB Keyboard Bridge ===");
+  Serial.println("=== ESP32-S3 USB/BLE Keyboard Bridge ===");
   Serial.println("USB mode: composite HID (keyboard + mouse + media), native USB-OTG port");
-  Serial.println("If HID doesn't appear on Device A, use the board's native USB-OTG port (not UART/COM port).");
+  Serial.println("BLE mode: HID over GATT (keyboard + mouse + media), pair from the target device");
+  Serial.println("If USB HID doesn't appear, use the board's native USB-OTG port (not UART/COM port).");
   Serial.printf("AP SSID: %s\n", Config::AP_SSID);
+  Serial.printf("BLE name: %s\n", Config::BLE_DEVICE_NAME);
   Serial.printf("mDNS (STA): http://%s.local/ (if supported on your network)\n", Config::MDNS_HOST);
+  Serial.printf("Output mode: %s\n", HidOutput::modeName(g_output.mode()));
   Serial.printf("Control PIN: %s\n", (Config::CONTROL_PIN && Config::CONTROL_PIN[0]) ? Config::CONTROL_PIN : "(disabled)");
 }
 
 void loop() {
   g_wifi.loop(g_status);
+  g_ble.loop(g_status);
+  g_status.hidReady = g_hid.isReady();
   maybeStartOta();
   if (g_status.otaReady) ArduinoOTA.handle();
   g_web.loop();
@@ -91,13 +115,17 @@ void loop() {
   const uint32_t now = millis();
   if (now - g_lastStatusLogMs >= 5000) {
     g_lastStatusLogMs = now;
-    Serial.printf("[status] mode=%s sta=%d ip=%s ota=%d ws=%d hid=%d pressed=%u mouse=%s media=%s err=%s\n",
+    Serial.printf("[status] mode=%s sta=%d ip=%s ota=%d ws=%d hid=%d out=%s ble=%d/%d/%d pressed=%u mouse=%s media=%s err=%s\n",
                   wifiModeToString(g_status.wifiMode),
                   g_status.staConnected ? 1 : 0,
                   g_status.ip.c_str(),
                   g_status.otaReady ? 1 : 0,
                   g_status.wsClientConnected ? 1 : 0,
                   g_status.hidReady ? 1 : 0,
+                  HidOutput::modeName(g_status.outputMode),
+                  g_status.bleReady ? 1 : 0,
+                  g_status.bleAdvertising ? 1 : 0,
+                  g_status.bleConnected ? 1 : 0,
                   (unsigned)g_hid.pressedCount(),
                   g_mouse.pressedListCsv().c_str(),
                   g_media.pressedCode().c_str(),

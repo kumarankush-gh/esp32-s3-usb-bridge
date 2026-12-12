@@ -1,10 +1,29 @@
 #include "input_controller.h"
 
-void InputController::begin(HidKeyboard &hid, HidMouse &mouse, HidMedia &media, StatusState &status) {
+#include "hid_output.h"
+
+void InputController::begin(HidKeyboard &hid, HidMouse &mouse, HidMedia &media, StatusState &status,
+                            HidOutput &output) {
   hid_ = &hid;
   mouse_ = &mouse;
   media_ = &media;
   status_ = &status;
+  output_ = &output;
+}
+
+bool InputController::setOutputMode(Config::OutputMode mode, String &errorCode) {
+  if (!output_ || !status_) {
+    errorCode = "not_ready";
+    return false;
+  }
+  releaseAllInputs();
+  if (!output_->setMode(mode, *status_)) {
+    errorCode = "bad_output_mode";
+    return false;
+  }
+  status_->lastKey = String("output_mode:") + HidOutput::modeName(mode);
+  status_->lastKeyMs = millis();
+  return true;
 }
 
 void InputController::loop() {

@@ -1,12 +1,12 @@
 # esp32-s3-usb-bridge
 
-Turn an **ESP32-S3** into a **USB HID keyboard, mouse, and media remote** that you control from a
-web page over Wi-Fi. The target machine sees a normal USB HID device — no drivers, no software on
-the host.
+Turn an **ESP32-S3** into a **USB and/or Bluetooth HID keyboard, mouse, and media remote** that you
+control from a web page over Wi-Fi. The target machine sees a normal HID device over USB, Bluetooth
+LE, or both — no drivers, no software on the host.
 
 [![build](https://github.com/kumarankush-gh/esp32-s3-usb-bridge/actions/workflows/build.yml/badge.svg)](https://github.com/kumarankush-gh/esp32-s3-usb-bridge/actions/workflows/build.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![version](https://img.shields.io/badge/version-0.3.0-informational.svg)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.4.0-informational.svg)](CHANGELOG.md)
 [![platform](https://img.shields.io/badge/platform-ESP32--S3-orange.svg)](https://www.espressif.com/en/products/socs/esp32-s3)
 
 > **Status:** working prototype, single-user, trusted-LAN only. Not hardened for the open internet.
@@ -20,13 +20,15 @@ the host.
 | **Keyboard** | Full US-layout typing via browser `keydown`/`keyup`, including modifiers, arrows, function keys, and shortcuts |
 | **Soft keyboard** | On phones/tablets the capture box raises the on-screen keyboard; typed text (including paste) is sent through `/api/text` |
 | **Mouse** | Desktop click-to-capture (Pointer Lock) with real mouse move/click/scroll; touch drag fallback, 5 buttons (left/right/middle/back/forward) |
-| **Media keys** | Volume ±, mute, play/pause, previous, next (USB consumer control) |
-| **Composite HID** | Keyboard + mouse + consumer control in **one** USB device |
+| **Media keys** | Volume ±, mute, play/pause, previous, next (USB and Bluetooth consumer control) |
+| **Composite HID** | Keyboard + mouse + consumer control in **one** USB device and one BLE HID device |
+| **Output routing** | Choose **Both** (default), **USB only**, or **Bluetooth only** from the web UI; the choice persists in NVS |
+| **Bluetooth HID** | HID over GATT (HOGP) with keyboard, 5-button mouse, and media; default name `ESP32 KB Bridge` |
 | **Web UI** | Served from the ESP32 itself; embedded HTML/CSS/JS, no build step |
 | **Wi-Fi setup** | Captive-style AP mode on first boot, then STA with NVS-stored credentials |
 | **Control PIN** | All mutating API calls require an `X-Control-Pin` header |
 | **Single controller** | One browser owns input at a time; others get `busy` |
-| **Safety releases** | Inputs are released on blur, page hide, timeout, or on demand |
+| **Safety releases** | Inputs are released on blur, page hide, timeout, BLE disconnect, or on demand |
 | **Reset** | Session reset (release inputs + drop claim) and factory reset (erase Wi-Fi, reboot to AP) |
 | **OTA updates** | ArduinoOTA over Wi-Fi (`esp32-kb.local:3232`) |
 
@@ -40,7 +42,11 @@ the host.
   - **UART / USB-serial** (`UART`, `COM`, `CH340`, `CP210x`) → used for flashing and logs
 
 Power and HID both come from the native port. If the target does not see a keyboard, you are almost
-certainly plugged into the UART port.
+certainly plugged into the UART port — or you are in Bluetooth-only mode with no BLE host connected.
+
+Bluetooth output needs only **power** (any USB port or a charger); the ESP32-S3 does not support
+Bluetooth Classic, so the target must support **Bluetooth LE HID (HOGP)**. Android, Windows, Linux,
+iOS, and macOS do.
 
 > Android targets may need a **powered OTG adapter/hub** — the ESP32 can draw more current than a
 > phone supplies.
@@ -80,8 +86,14 @@ or at `http://esp32-kb.local/` (mDNS, network-dependent).
 
 ### 3. Connect the target
 
-Plug the **native USB port** into the target machine. It should enumerate as a composite
-keyboard/mouse/consumer device.
+Choose how input reaches the target:
+
+- **USB:** plug the **native USB port** into the target machine. It should enumerate as a composite
+  keyboard/mouse/consumer device.
+- **Bluetooth:** pair the target with **`ESP32 KB Bridge`**. Pairing uses BLE Just Works (no PIN) and
+  bonds for reconnects. The ESP32 needs power only.
+- **Both:** do both; the **Output Route** selector in the web UI controls which transports receive
+  input. The default is **Both**.
 
 ### 4. Control it
 
@@ -92,7 +104,24 @@ keyboard/mouse/consumer device.
 4. In the **Mouse / Trackpad** card, click the pad on a desktop to capture the pointer (move, click
    and scroll with your real mouse; press **Esc** to release). On touch, drag to move, tap to
    left-click, and use the wheel buttons.
-5. Use **Release All Inputs** if anything sticks.
+5. Use the **Output Route** selector to send input to USB, Bluetooth, or both. Switching releases
+   all pressed inputs first.
+6. Use **Release All Inputs** if anything sticks.
+
+---
+
+## Bluetooth pairing
+
+- **Device name:** `ESP32 KB Bridge` (`Config::BLE_DEVICE_NAME` in `include/config.h`).
+- **Security:** BLE Just Works + bonding + LE Secure Connections. There is **no PIN/passkey yet**;
+  a future version can add BLE security (see Roadmap).
+- The ESP32 advertises whenever no host is connected and automatically re-advertises after a
+  disconnect. Up to one BLE host is connected at a time.
+- On the target, open Bluetooth settings, scan, and select **`ESP32 KB Bridge`**. It appears as a
+  keyboard with mouse and media controls.
+- If the BLE link drops, all pressed inputs are released so the host cannot keep a key stuck.
+- Bluetooth mouse reports carry X/Y and the vertical wheel; horizontal **pan is USB-only**.
+- Bluetooth output does not require a data connection to the target; power the ESP32 from any port.
 
 ---
 
@@ -135,6 +164,7 @@ Base URL is `http://<device-ip>/` (port 80). Requests are JSON; all `/api/*` end
 | `GET` | `/` | — | Web UI |
 | `GET` | `/api/status` | — | Status snapshot (open, no PIN) |
 | `POST` | `/api/wifi` | `{ssid, password}` | Save credentials and reconnect |
+| `POST` | `/api/output` | `{mode:"both"\|"usb"\|"ble"}` | Select output route; releases all inputs first. Persists in NVS |
 | `POST` | `/api/ws/claim` | `{clientId}` | Become the controller (`409 busy` if taken) |
 | `POST` | `/api/ws/release` | `{clientId}` | Give up control |
 | `POST` | `/api/ws/release_all` | `{clientId, reason}` | Release every held key/button |
@@ -178,7 +208,24 @@ curl -s -X POST http://esp32-kb.local/api/text \
 ```
 
 Errors are `{"ok":false,"error":"<code>"}`. Common codes: `pin_required`, `bad_pin`, `busy`,
-`invalid_json`, `not_controller`, `not_ready`, `empty_text`, `text_too_long`.
+`invalid_json`, `not_controller`, `not_ready`, `empty_text`, `text_too_long`, `bad_output_mode`.
+
+`GET /api/status` includes `hid.ready`, `output.mode`/`output.usb`/`output.ble`, and BLE state under
+`ble` (`ready`, `connected`, `advertising`, `name`, `address`).
+
+Example — switch to Bluetooth-only output and back to both:
+
+```bash
+curl -s -X POST http://esp32-kb.local/api/output \
+  -H 'Content-Type: application/json' \
+  -H 'X-Control-Pin: 1234' \
+  -d '{"mode":"ble"}'
+
+curl -s -X POST http://esp32-kb.local/api/output \
+  -H 'Content-Type: application/json' \
+  -H 'X-Control-Pin: 1234' \
+  -d '{"mode":"both"}'
+```
 
 ---
 
@@ -219,8 +266,18 @@ The OTA environment uses `espota` and releases all HID inputs before an update s
 
 **Target does not see a keyboard/mouse**
 - Confirm you used the **native USB/OTG** port, not UART.
+- In the web UI, check that the **Output Route** is `Both` or `USB only`, and that **USB HID** says
+  `ready`.
 - Unplug and replug the native cable after flashing so the host re-enumerates.
 - On Android, use a powered OTG adapter.
+
+**Bluetooth device does not appear, or input does nothing over Bluetooth**
+- Check the **Bluetooth** status pill: it should say `advertising` (waiting for a host) or
+  `connected`. `not ready` means BLE failed to start — reboot and check the UART log at `115200`.
+- Set the **Output Route** to `Both` or `Bluetooth only`; `USB only` deliberately skips BLE.
+- Remove/forget `ESP32 KB Bridge` on the host and pair again if it connected before a firmware
+  change. BLE bonds are stored on both sides.
+- Bluetooth mouse input has no horizontal pan; use USB if you need pan.
 
 **`esp32-kb.local` does not resolve**
 - Use the device IP from your router instead; many networks block or don't forward mDNS.
@@ -253,11 +310,17 @@ OTA_PASSWORD  = "ankush007";  // OTA password (also in platformio.ini --auth)
 Use it only on a **trusted LAN**. Do not port-forward the device. Treat it like a remote keyboard
 plugged into your computer — because that is exactly what it is.
 
+Bluetooth pairing currently uses **Just Works** (no BLE PIN/passkey) with bonding and LE Secure
+Connections. Anyone in radio range can attempt to pair, so only enable Bluetooth output where that is
+acceptable; a future version can add a BLE passkey/security gate.
+
 Known limitations (v1): US layout only, relative mouse only, one controller at a time, no TLS, no
-per-device token. Soft-keyboard input is limited to printable ASCII.
+per-device token, no BLE passkey. Soft-keyboard input is limited to printable ASCII. Horizontal pan
+is USB-only.
 
 Wi-Fi modem sleep is disabled once the device connects to your network to keep mouse latency low;
-expect slightly higher idle power draw.
+expect slightly higher idle power draw. BLE and Wi-Fi share the radio, so heavy traffic on one may
+slightly affect the other.
 
 ---
 
@@ -266,7 +329,9 @@ expect slightly higher idle power draw.
 ```
 src/
   main.cpp              boot, wiring, status loop, OTA
+  ble_hid.cpp           BLE HID (HOGP) device, composite report map, advertising
   hid_devices.cpp       composite USB HID device instances
+  hid_output.cpp        output route (Both/USB/BLE) + NVS persistence
   hid_keyboard.cpp      browser key code -> HID report (US layout) + text typing
   hid_mouse.cpp         relative movement, buttons, wheel
   hid_media.cpp         consumer/media key mapping
@@ -274,7 +339,7 @@ src/
   web_app.cpp           HTTP routes and JSON handlers
   wifi_portal.cpp       AP/STA state machine + NVS credentials
 include/
-  config.h              pins, defaults, PIN, OTA, timings
+  config.h              pins, defaults, PIN, OTA, BLE name, output mode, timings
   web_ui.h              embedded web UI (HTML/CSS/JS)
   ...
 docs/
@@ -291,6 +356,7 @@ Further design notes live in [`docs/README.md`](docs/README.md) and
 
 - Layout support / key remapping (non-US layouts)
 - Absolute pointer / touchpad mapping and more media keys
+- BLE passkey/LESC gate instead of Just Works, plus per-host management
 - Stronger auth (per-device token instead of a shared PIN)
 - Diagnostics page and structured logs
 - Optional WebSocket transport for lower latency

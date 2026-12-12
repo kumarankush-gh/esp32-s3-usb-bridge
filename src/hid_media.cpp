@@ -1,5 +1,7 @@
 #include "hid_media.h"
+#include "ble_hid.h"
 #include "hid_devices.h"
+#include "hid_output.h"
 
 // USB HID Consumer Page usages. Values not defined in
 // USBHIDConsumerControl.h are spelled out explicitly.
@@ -45,9 +47,23 @@ const HidMedia::MapEntry HidMedia::kMap[] = {
 
 const size_t HidMedia::kMapSize = sizeof(HidMedia::kMap) / sizeof(HidMedia::kMap[0]);
 
-void HidMedia::begin() {
+void HidMedia::begin(HidOutput &output, BleHid &ble) {
+  output_ = &output;
+  ble_ = &ble;
   hidConsumerDevice().begin();
   ready_ = true;
+}
+
+bool HidMedia::isReady() const {
+  const bool usb = (!output_ || output_->usbEnabled()) && ready_;
+  const bool ble = output_ && output_->bleEnabled() && ble_ && ble_->isReady() &&
+                   ble_->isConnected();
+  return usb || ble;
+}
+
+bool HidMedia::sendBleUsage(uint16_t usage) {
+  if (!output_ || !output_->bleEnabled() || !ble_) return false;
+  return ble_->sendConsumerUsage(usage);
 }
 
 const HidMedia::MapEntry *HidMedia::find(const String &code) const {
@@ -63,32 +79,39 @@ bool HidMedia::isSupportedCode(const String &code) const {
 
 bool HidMedia::pressCode(const String &code) {
   const MapEntry *e = find(code);
-  if (!e || !ready_) return false;
+  if (!e || !isReady()) return false;
 
   // Consumer control carries a single usage at a time.
   if (pressed_ == e) return true;
-  if (pressed_) hidConsumerDevice().release();
+  releaseAll();
 
-  size_t sent = hidConsumerDevice().press(e->usage);
-  if (!sent) {
-    pressed_ = nullptr;
-    return false;
+  bool sent = false;
+  if (!output_ || output_->usbEnabled()) {
+    sent = hidConsumerDevice().press(e->usage) > 0;
   }
+  if (sendBleUsage(e->usage)) sent = true;
+
+  if (!sent) return false;
   pressed_ = e;
   return true;
 }
 
 bool HidMedia::releaseCode(const String &code) {
-  if (!ready_ || !pressed_) return false;
+  if (!isReady() || !pressed_) return false;
   if (!code.equals(pressed_->code)) return false;
-  hidConsumerDevice().release();
-  pressed_ = nullptr;
+  releaseAll();
   return true;
 }
 
 void HidMedia::releaseAll() {
-  if (!ready_ || !pressed_) return;
-  hidConsumerDevice().release();
+  if (pressed_ && (!output_ || output_->usbEnabled())) {
+    hidConsumerDevice().release();
+  }
+  if (output_ && output_->bleEnabled()) {
+    // Send a zero usage so a host that missed the release recovers. Harmless
+    // when nothing was pressed.
+    sendBleUsage(0);
+  }
   pressed_ = nullptr;
 }
 

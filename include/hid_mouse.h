@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 
+class HidOutput;
+class BleHid;
+
 struct MouseActionResult {
   bool ok = false;
   const char *error = nullptr;
@@ -12,8 +15,8 @@ struct MouseActionResult {
 // an error instead of crashing).
 class HidMouse {
 public:
-  void begin();
-  bool isReady() const { return ready_; }
+  void begin(HidOutput &output, BleHid &ble);
+  bool isReady() const;
 
   // Button names are the same strings used by the web API:
   // "left", "right", "middle", "back", "forward".
@@ -31,6 +34,10 @@ public:
   String pressedListCsv() const;
 
 private:
+  bool sendBle(uint8_t mask, int8_t dx, int8_t dy, int8_t wheel);
+
+  HidOutput *output_ = nullptr;
+  BleHid *ble_ = nullptr;
   bool ready_ = false;
   uint8_t buttons_ = 0;
 };

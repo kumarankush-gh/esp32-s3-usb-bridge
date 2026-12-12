@@ -1,14 +1,17 @@
 #include "web_app.h"
 
-void WebApp::begin(StatusState &status, WifiPortal &wifiPortal, HidKeyboard &hid, InputController &input) {
+void WebApp::begin(StatusState &status, WifiPortal &wifiPortal, HidKeyboard &hid, InputController &input,
+                   HidOutput &output) {
   status_ = &status;
   wifiPortal_ = &wifiPortal;
   hid_ = &hid;
   input_ = &input;
+  output_ = &output;
 
   server_.on("/", HTTP_GET, [this]() { handleRoot(); });
   server_.on("/api/status", HTTP_GET, [this]() { handleStatus(); });
   server_.on("/api/wifi", HTTP_POST, [this]() { handleWifiSave(); });
+  server_.on("/api/output", HTTP_POST, [this]() { handleOutput(); });
   server_.on("/api/ws/claim", HTTP_POST, [this]() { handleWsClaim(); });
   server_.on("/api/ws/release", HTTP_POST, [this]() { handleWsRelease(); });
   server_.on("/api/ws/release_all", HTTP_POST, [this]() { handleWsReleaseAll(); });
@@ -53,6 +56,14 @@ void WebApp::handleStatus() {
   doc["wifi"]["ip"] = status_->ip;
   doc["wifi"]["apActive"] = status_->apActive;
   doc["hid"]["ready"] = hid_->isReady();
+  doc["output"]["mode"] = output_ ? HidOutput::modeName(status_->outputMode) : "both";
+  doc["output"]["usb"] = output_ ? output_->usbEnabled() : false;
+  doc["output"]["ble"] = output_ ? output_->bleEnabled() : false;
+  doc["ble"]["ready"] = status_->bleReady;
+  doc["ble"]["connected"] = status_->bleConnected;
+  doc["ble"]["advertising"] = status_->bleAdvertising;
+  doc["ble"]["name"] = status_->bleName;
+  doc["ble"]["address"] = status_->bleAddress;
   doc["ota"]["ready"] = status_->otaReady;
   doc["device"]["version"] = Config::FIRMWARE_VERSION;
   doc["device"]["chip"] = ESP.getChipModel();
@@ -221,6 +232,36 @@ void WebApp::handleText() {
   out["ok"] = ok;
   if (!ok) out["error"] = err;
   sendJson(ok ? 200 : (err == "busy" ? 409 : 400), out);
+}
+
+void WebApp::handleOutput() {
+  if (!requirePin()) return;
+  if (!input_ || !status_ || !output_) {
+    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    return;
+  }
+  JsonDocument body;
+  if (!readJsonBody(body)) {
+    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    return;
+  }
+  String modeValue = String((const char *)(body["mode"] | ""));
+  Config::OutputMode mode;
+  if (!HidOutput::parseMode(modeValue, mode)) {
+    sendError(400, "bad_output_mode");
+    return;
+  }
+  String err;
+  if (!input_->setOutputMode(mode, err)) {
+    sendError(400, err.c_str());
+    return;
+  }
+  JsonDocument out;
+  out["ok"] = true;
+  out["mode"] = HidOutput::modeName(mode);
+  out["usb"] = output_->usbEnabled();
+  out["ble"] = output_->bleEnabled();
+  sendJson(200, out);
 }
 
 void WebApp::handleCaptureState() {

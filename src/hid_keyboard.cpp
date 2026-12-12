@@ -1,7 +1,11 @@
 #include "hid_keyboard.h"
 
 #include <USB.h>
+#include <cstring>
+
+#include "ble_hid.h"
 #include "hid_devices.h"
+#include "hid_output.h"
 
 // HID keycodes from TinyUSB (USB HID Usage Tables). Modifiers use 0xE0-0xE7.
 // We use a static map for browser KeyboardEvent.code -> HID usage.
@@ -90,12 +94,21 @@ const CharEntry *findChar(char c) {
 }
 }  // namespace
 
-void HidKeyboard::begin() {
+void HidKeyboard::begin(HidOutput &output, BleHid &ble) {
+  output_ = &output;
+  ble_ = &ble;
   // Native USB HID only (CDC disabled by build flags). This makes the board
   // enumerate as a composite HID device (keyboard + mouse + media).
   USB.begin();
   hidKeyboardDevice().begin();
   ready_ = true;
+}
+
+bool HidKeyboard::isReady() const {
+  const bool usb = !output_ || output_->usbEnabled();
+  const bool ble = output_ && output_->bleEnabled() && ble_ && ble_->isReady() &&
+                   ble_->isConnected();
+  return (usb && ready_) || ble;
 }
 
 const HidKeyboard::MapEntry *HidKeyboard::find(const String &code) const {
@@ -140,24 +153,56 @@ bool HidKeyboard::removePressed(uint8_t hid, bool isModifier) {
   return true;
 }
 
+uint8_t HidKeyboard::modifiersMask() const {
+  uint8_t mask = 0;
+  for (size_t i = 0; i < kMaxPressed; ++i) {
+    if (pressedUsed_[i] && pressedIsModifier_[i] && pressedHid_[i] >= 0xE0 &&
+        pressedHid_[i] <= 0xE7) {
+      mask |= (uint8_t)(1 << (pressedHid_[i] - 0xE0));
+    }
+  }
+  return mask;
+}
+
+void HidKeyboard::fillKeys(uint8_t keys[6]) const {
+  memset(keys, 0, 6);
+  size_t slot = 0;
+  for (size_t i = 0; i < kMaxPressed && slot < 6; ++i) {
+    if (!pressedUsed_[i] || pressedIsModifier_[i]) continue;
+    keys[slot++] = pressedHid_[i];
+  }
+}
+
+bool HidKeyboard::sendBleState() {
+  if (!output_ || !output_->bleEnabled() || !ble_) return false;
+  uint8_t keys[6];
+  fillKeys(keys);
+  return ble_->sendKeyboardReport(modifiersMask(), keys);
+}
+
 KeyActionResult HidKeyboard::pressCode(const String &code) {
   KeyActionResult r;
   const MapEntry *e = find(code);
   if (!e) { r.error = "unsupported_code"; return r; }
-  if (!ready_) { r.error = "hid_not_ready"; return r; }
   if (!addPressed(e->hid, e->isModifier)) {
     // Already pressed (or tracker full). Avoid duplicate HID press reports.
     r.ok = true;
     r.changed = false;
     return r;
   }
-  // pressRaw expects HID keycodes (0x04.. etc) and modifiers (0xE0..0xE7)
-  size_t sent = hidKeyboardDevice().pressRaw(e->hid);
-  r.ok = (sent > 0);
-  r.changed = r.ok;
+
+  bool sent = false;
+  if (!output_ || output_->usbEnabled()) {
+    // pressRaw expects HID keycodes (0x04.. etc) and modifiers (0xE0..0xE7)
+    sent = hidKeyboardDevice().pressRaw(e->hid) > 0;
+  }
+  if (sendBleState()) sent = true;
+
+  r.ok = sent;
+  r.changed = sent;
   if (!r.ok) {
     removePressed(e->hid, e->isModifier);
-    r.error = "press_failed";
+    r.error = "hid_not_ready";
   }
   return r;
 }
@@ -166,17 +211,22 @@ KeyActionResult HidKeyboard::releaseCode(const String &code) {
   KeyActionResult r;
   const MapEntry *e = find(code);
   if (!e) { r.error = "unsupported_code"; return r; }
-  if (!ready_) { r.error = "hid_not_ready"; return r; }
   bool wasTracked = removePressed(e->hid, e->isModifier);
-  size_t sent = hidKeyboardDevice().releaseRaw(e->hid);
-  r.ok = (sent > 0);
+
+  bool sent = false;
+  if (!output_ || output_->usbEnabled()) {
+    sent = hidKeyboardDevice().releaseRaw(e->hid) > 0;
+  }
+  if (sendBleState()) sent = true;
+
+  r.ok = sent;
   r.changed = wasTracked;
-  if (!r.ok) r.error = "release_failed";
+  if (!r.ok) r.error = "hid_not_ready";
   return r;
 }
 
 bool HidKeyboard::typeText(const String &text) {
-  if (!ready_) return false;
+  if (!isReady()) return false;
 
   bool typed = false;
   for (size_t i = 0; i < text.length(); ++i) {
@@ -224,8 +274,13 @@ bool HidKeyboard::typeText(const String &text) {
 }
 
 void HidKeyboard::releaseAll() {
-  if (!ready_) return;
-  hidKeyboardDevice().releaseAll();
+  if (!output_ || output_->usbEnabled()) {
+    hidKeyboardDevice().releaseAll();
+  }
+  if (output_ && output_->bleEnabled() && ble_) {
+    uint8_t keys[6] = {0};
+    ble_->sendKeyboardReport(0, keys);
+  }
   for (size_t i = 0; i < kMaxPressed; ++i) {
     pressedUsed_[i] = false;
     pressedHid_[i] = 0;

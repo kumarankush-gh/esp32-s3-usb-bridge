@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 
+class HidOutput;
+class BleHid;
+
 struct KeyActionResult {
   bool ok = false;
   bool changed = false;
@@ -10,8 +13,8 @@ struct KeyActionResult {
 
 class HidKeyboard {
 public:
-  void begin();
-  bool isReady() const { return ready_; }
+  void begin(HidOutput &output, BleHid &ble);
+  bool isReady() const;
 
   bool isSupportedCode(const String &code) const;
   KeyActionResult pressCode(const String &code);
@@ -38,7 +41,12 @@ private:
   int pressedIndex(uint8_t hid, bool isModifier) const;
   bool addPressed(uint8_t hid, bool isModifier);
   bool removePressed(uint8_t hid, bool isModifier);
+  uint8_t modifiersMask() const;
+  void fillKeys(uint8_t keys[6]) const;
+  bool sendBleState();
 
+  HidOutput *output_ = nullptr;
+  BleHid *ble_ = nullptr;
   bool ready_ = false;
   static constexpr size_t kMaxPressed = 16;
   uint8_t pressedHid_[kMaxPressed] = {0};

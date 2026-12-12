@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "config.h"
 
 enum class WifiModeState : uint8_t {
   Boot,
@@ -18,6 +19,13 @@ struct StatusState {
   bool hidReady = false;
   bool otaReady = false;
   bool captureEnabled = false; // client-side focus state (reported/derived)
+  // Output routing (USB / Bluetooth) and BLE state.
+  Config::OutputMode outputMode = Config::DEFAULT_OUTPUT_MODE;
+  bool bleReady = false;
+  bool bleAdvertising = false;
+  bool bleConnected = false;
+  String bleName;
+  String bleAddress;
   String ssid;
   String ip;
   String lastError;
