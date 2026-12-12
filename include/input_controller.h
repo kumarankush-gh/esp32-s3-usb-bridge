@@ -30,6 +30,10 @@ public:
   void onCaptureState(const String &clientId, bool active);
   void fillStatus(JsonDocument &doc) const;
   bool hasController() const { return hasController_; }
+  uint32_t lastInputMs() const { return lastInputMs_; }
+
+  // Called when auth locks the session (manual or idle timeout).
+  void lockSession(const char *reason);
 
 private:
   static constexpr size_t kMaxTextLength = 128;
@@ -45,4 +49,5 @@ private:
   bool hasController_ = false;
   String controllerId_;
   uint32_t lastSeenMs_ = 0;
+  uint32_t lastInputMs_ = 0;
 };

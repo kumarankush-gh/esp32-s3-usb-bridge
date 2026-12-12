@@ -3,15 +3,17 @@
 #include <Arduino.h>
 
 namespace Config {
-constexpr const char *FIRMWARE_VERSION = "0.4.0";
+constexpr const char *FIRMWARE_VERSION = "0.5.0";
 constexpr const char *AP_SSID = "esp32 keyboard";
 constexpr const char *AP_PASS = "ankush007"; // WPA2 requires >=8 chars
 constexpr const char *MDNS_HOST = "esp32-kb";
 constexpr const char *BLE_DEVICE_NAME = "ESP32 KB Bridge";
 
-// Soft control gate for the web API (LAN hardening). Clients must send this
-// value in the "X-Control-Pin" header. Set to "" to disable the check.
-constexpr const char *CONTROL_PIN = "1234";
+// Bootstrap control PIN. The live PIN is stored as a salted hash in NVS and can
+// be changed from the web UI; this value is only used until the first change or
+// after a factory reset.
+constexpr const char *DEFAULT_PIN = "1234";
+constexpr uint32_t AUTO_LOCK_MS = 10UL * 60UL * 1000UL;
 
 // OTA (over Wi-Fi) password. OTA uses mDNS host Config::MDNS_HOST.
 constexpr const char *OTA_PASSWORD = "ankush007";

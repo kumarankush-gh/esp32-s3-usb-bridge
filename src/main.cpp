@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoOTA.h>
 
+#include "auth.h"
 #include "config.h"
 #include "ble_hid.h"
 #include "hid_keyboard.h"
@@ -22,6 +23,7 @@ HidMedia g_media;
 WifiPortal g_wifi;
 WebApp g_web;
 InputController g_input;
+AuthManager g_auth;
 
 uint32_t g_lastStatusLogMs = 0;
 
@@ -89,7 +91,9 @@ void setup() {
   g_status.hidReady = g_hid.isReady();
 
   g_input.begin(g_hid, g_mouse, g_media, g_status, g_output);
-  g_web.begin(g_status, g_wifi, g_hid, g_input, g_output);
+  g_auth.begin(g_status);
+  g_auth.setOnLock([](const char *reason) { g_input.lockSession(reason ? reason : "auth_lock"); });
+  g_web.begin(g_status, g_wifi, g_hid, g_input, g_output, g_auth);
 
   Serial.println();
   Serial.println("=== ESP32-S3 USB/BLE Keyboard Bridge ===");
@@ -100,7 +104,10 @@ void setup() {
   Serial.printf("BLE name: %s\n", Config::BLE_DEVICE_NAME);
   Serial.printf("mDNS (STA): http://%s.local/ (if supported on your network)\n", Config::MDNS_HOST);
   Serial.printf("Output mode: %s\n", HidOutput::modeName(g_output.mode()));
-  Serial.printf("Control PIN: %s\n", (Config::CONTROL_PIN && Config::CONTROL_PIN[0]) ? Config::CONTROL_PIN : "(disabled)");
+  if (g_auth.pinIsDefault()) {
+    Serial.println("[auth] default PIN active; change it from the web UI security card");
+  }
+  Serial.printf("Auto-lock: %lu minutes without input\n", (unsigned long)(Config::AUTO_LOCK_MS / 60000UL));
 }
 
 void loop() {
@@ -111,6 +118,7 @@ void loop() {
   if (g_status.otaReady) ArduinoOTA.handle();
   g_web.loop();
   g_input.loop();
+  g_auth.loop(g_status, g_input.lastInputMs());
 
   const uint32_t now = millis();
   if (now - g_lastStatusLogMs >= 5000) {

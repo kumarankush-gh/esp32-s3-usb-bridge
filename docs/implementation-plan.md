@@ -2,8 +2,9 @@
 
 This plan implements the project defined in `README.md` (SSOT). Do not duplicate requirements here.
 
-> **Status (2026-12-12):** Implemented through v0.4.0. Mouse, media keys, control PIN, OTA,
-> soft-keyboard text input, desktop pointer capture, and USB/BLE dual HID output are included.
+> **Status (2026-12-12):** Implemented through v0.5.0. Mouse, media keys, PIN session auth with
+> auto-lock, OTA, soft-keyboard text input, desktop pointer capture, and USB/BLE dual HID output
+> are included.
 > The planned WebSocket transport was replaced by HTTP POST JSON (see §4). Both PlatformIO
 > environments build; on-hardware validation remains pending (no board attached during development).
 
@@ -58,40 +59,41 @@ Design rules (kept):
 
 ### Endpoints
 - `GET /` -> single-page UI (open)
-- `GET /api/status` -> status snapshot (open, no control capability)
-- `POST /api/wifi` -> `{ssid, password}` (PIN)
+- `GET /api/status` -> status snapshot (open)
+- `POST /api/session` -> `{pin}` unlocks and returns a short-lived session token
+- `POST /api/lock` -> `{}` locks the session and releases inputs (auth required)
+- `POST /api/pin` -> `{currentPin, newPin}` changes the stored PIN (auth required)
+- `POST /api/wifi` -> `{ssid, password}` (auth)
 - `POST /api/output` -> `{mode:"both"|"usb"|"ble"}` selects the output route; releases all inputs
-  before applying and persists the choice in NVS (PIN)
-- `POST /api/ws/claim` -> `{clientId}`; also used as heartbeat refresh (PIN)
-- `POST /api/ws/release` -> `{clientId}` (PIN)
-- `POST /api/ws/release_all` -> `{clientId, reason}` (PIN)
-- `POST /api/key` -> `{clientId, event:"down"|"up", code}` keyboard or media code (PIN)
+  before applying and persists the choice in NVS (auth)
+- `POST /api/ws/claim` -> `{clientId}`; also used as heartbeat refresh (auth)
+- `POST /api/ws/release` -> `{clientId}` (auth)
+- `POST /api/ws/release_all` -> `{clientId, reason}` (auth)
+- `POST /api/key` -> `{clientId, event:"down"|"up", code}` keyboard or media code (auth)
 - `POST /api/text` -> `{clientId, text}` printable US-ASCII text for soft keyboards/paste;
-  `\n`/`\t`/`\b` map to Enter/Tab/Backspace; max 128 chars per request (PIN)
-- `POST /api/mouse/move` -> `{clientId, dx, dy, wheel, pan}` (PIN)
-- `POST /api/mouse/button` -> `{clientId, button, action:"down"|"up"|"click"}` (PIN)
-- `POST /api/capture_state` -> `{clientId, active}` (PIN)
+  `\n`/`\t`/`\b` map to Enter/Tab/Backspace; max 128 chars per request (auth)
+- `POST /api/mouse/move` -> `{clientId, dx, dy, wheel, pan}` (auth)
+- `POST /api/mouse/button` -> `{clientId, button, action:"down"|"up"|"click"}` (auth)
+- `POST /api/capture_state` -> `{clientId, active}` (auth)
 - `POST /api/reset` -> `{clientId, wipeWifi}`; session reset releases all inputs and drops the
-  controller claim, `wipeWifi:true` also erases saved Wi-Fi and reboots into AP mode (PIN)
+  controller claim, `wipeWifi:true` also erases saved Wi-Fi + stored PIN and reboots into AP mode (auth)
 
-All mutating endpoints require header `X-Control-Pin` (default `1234`, `Config::CONTROL_PIN`;
-empty string disables the check). Arduino-ESP32's `WebServer` only collects `Authorization`/`ETag`
-by default, so `WebApp::begin` registers `X-Control-Pin` via `collectHeaders()`; otherwise every
-request looks header-less and fails with `pin_required`.
+Mutating endpoints require auth: `X-Session-Token` (preferred) or `X-Control-Pin` fallback. The web UI
+uses `/api/session`. Arduino-ESP32's `WebServer` only collects a few headers by default, so
+`WebApp::begin` registers `X-Control-Pin`, `X-Session-Token`, `Origin`, `Content-Type`, and `Host`.
+Mutating JSON requests also enforce a same-host Origin/Host check.
 
 ### UI sections
-- **Status:** Wi-Fi mode/SSID/IP, controller, USB HID, Bluetooth, mouse, media, device info
+- **Status:** Wi-Fi mode/SSID/IP, controller, USB HID, Bluetooth, auth, mouse, media, device info
   (chip/uptime/heap/OTA/BLE)
-- **Wi-Fi config form** (PIN required)
-- **Output Route** selector: Both (default) / USB only / Bluetooth only (PIN required)
-- **Control PIN** card (stored in browser localStorage)
-- **Click-to-capture box** with a transparent text sink: physical key codes via `/api/key`,
-  IME/soft-keyboard text via `/api/text`
+- **Unlock/Lock/Change PIN** controls (session token stored in browser sessionStorage)
+- **Wi-Fi config form** (auth required)
+- **Output Route** selector: Both (default) / USB only / Bluetooth only (auth required)
+- **Unified control surface** with a transparent text sink: physical key codes via `/api/key`,
+  IME/soft-keyboard text via `/api/text`; desktop Pointer Lock or touch drag for mouse
 - **Media buttons:** Vol -, Vol +, Mute, Play/Pause, Prev, Next
-- **Trackpad:** desktop Pointer Lock (real mouse move/click/scroll, `Esc` to release); touch drag,
-  tap to left-click, hold Left/Right/Middle for drags, wheel buttons + mouse wheel, speed slider
 - **Release All Inputs** + Reconnect
-- **Reset:** Reset Session (release inputs + drop claim) and Factory Reset (erase Wi-Fi + reboot to AP)
+- **Reset:** Reset Session (release inputs + drop claim) and Factory Reset (erase Wi-Fi + stored PIN + reboot to AP)
 
 ### Browser input behavior
 - Keyboard only captured while the capture text sink is focused and a controller session exists.
@@ -121,9 +123,10 @@ Request bodies (client -> ESP32):
 ```
 
 Responses: `{"ok":true,...}` on success; `{"ok":false,"error":"<code>"}` otherwise.
-Error codes include `pin_required`, `bad_pin`, `busy`, `bad_client_id`, `unsupported_code`,
-`bad_key_event`, `bad_mouse_button`, `bad_mouse_action`, `bad_output_mode`, `hid_not_ready`,
-`not_ready`, `empty_text`, `text_too_long`.
+Error codes include `unauthorized`, `pin_required`, `bad_pin`, `pin_length`, `wrong_pin`,
+`too_many_attempts`, `bad_origin`, `bad_content_type`, `busy`, `bad_client_id`,
+`unsupported_code`, `bad_key_event`, `bad_mouse_button`, `bad_mouse_action`,
+`bad_output_mode`, `hid_not_ready`, `not_ready`, `empty_text`, `text_too_long`.
 
 Validation rules:
 - Declared `clientId` min length 8; only the claiming client may send input (`busy` otherwise).

@@ -1,15 +1,19 @@
 #include "web_app.h"
 
 void WebApp::begin(StatusState &status, WifiPortal &wifiPortal, HidKeyboard &hid, InputController &input,
-                   HidOutput &output) {
+                   HidOutput &output, AuthManager &auth) {
   status_ = &status;
   wifiPortal_ = &wifiPortal;
   hid_ = &hid;
   input_ = &input;
   output_ = &output;
+  auth_ = &auth;
 
   server_.on("/", HTTP_GET, [this]() { handleRoot(); });
   server_.on("/api/status", HTTP_GET, [this]() { handleStatus(); });
+  server_.on("/api/session", HTTP_POST, [this]() { handleSession(); });
+  server_.on("/api/pin", HTTP_POST, [this]() { handlePin(); });
+  server_.on("/api/lock", HTTP_POST, [this]() { handleLock(); });
   server_.on("/api/wifi", HTTP_POST, [this]() { handleWifiSave(); });
   server_.on("/api/output", HTTP_POST, [this]() { handleOutput(); });
   server_.on("/api/ws/claim", HTTP_POST, [this]() { handleWsClaim(); });
@@ -24,10 +28,9 @@ void WebApp::begin(StatusState &status, WifiPortal &wifiPortal, HidKeyboard &hid
   server_.onNotFound([this]() { handleNotFound(); });
 
   // Arduino-ESP32 WebServer only collects Authorization/ETag headers by
-  // default. Custom headers are dropped unless registered here; without this,
-  // every request looks like it is missing X-Control-Pin.
-  static const char *controlHeaders[] = {"X-Control-Pin"};
-  server_.collectHeaders(controlHeaders, 1);
+  // default. Custom headers are dropped unless registered here.
+  static const char *collected[] = {"X-Control-Pin", "X-Session-Token", "Origin", "Content-Type", "Host"};
+  server_.collectHeaders(collected, sizeof(collected) / sizeof(collected[0]));
 
   server_.begin();
 }
@@ -36,15 +39,27 @@ void WebApp::loop() {
   server_.handleClient();
 }
 
+void WebApp::applySecurityHeaders() {
+  server_.sendHeader("X-Frame-Options", "DENY");
+  server_.sendHeader("X-Content-Type-Options", "nosniff");
+  server_.sendHeader("Referrer-Policy", "no-referrer");
+  server_.sendHeader("Permissions-Policy", "geolocation=(), camera=(), microphone=()");
+  server_.sendHeader("Content-Security-Policy",
+                     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                     "frame-ancestors 'none'");
+  server_.sendHeader("Cache-Control", "no-store");
+}
+
 void WebApp::handleRoot() {
   // Always serve fresh UI after a firmware update (embedded HTML changes).
-  server_.sendHeader("Cache-Control", "no-store");
+  applySecurityHeaders();
   server_.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
 }
 
 void WebApp::handleStatus() {
   if (!status_ || !wifiPortal_ || !hid_ || !input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument doc;
@@ -74,6 +89,9 @@ void WebApp::handleStatus() {
   doc["pressedCount"] = (uint32_t)hid_->pressedCount();
   doc["pressed"] = hid_->pressedListCsv();
   doc["lastKey"] = status_->lastKey;
+  doc["auth"]["locked"] = status_->authLocked;
+  doc["auth"]["pinIsDefault"] = status_->authPinIsDefault;
+  doc["auth"]["autoLockMs"] = status_->authAutoLockMs;
   input_->fillStatus(doc);
   if (status_->lastError.length()) doc["lastError"] = status_->lastError;
   sendJson(200, doc);
@@ -85,15 +103,148 @@ bool WebApp::readJsonBody(JsonDocument &doc) {
   return !err;
 }
 
+String WebApp::clientIp() {
+  IPAddress ip = server_.client().remoteIP();
+  String out = ip.toString();
+  return out.length() ? out : String("unknown");
+}
+
+bool WebApp::requireJsonRequest() {
+  // CSRF defence: when a browser sends Origin, it must match the Host header.
+  if (server_.hasHeader("Origin")) {
+    String origin = server_.header("Origin");
+    if (origin.length() && origin != "null") {
+      const int scheme = origin.indexOf("://");
+      String originHost = scheme >= 0 ? origin.substring(scheme + 3) : origin;
+      const int slash = originHost.indexOf('/');
+      if (slash >= 0) originHost = originHost.substring(0, slash);
+      String host = server_.hasHeader("Host") ? server_.header("Host") : String("");
+      if (host.length() && !originHost.equalsIgnoreCase(host)) {
+        sendError(403, "bad_origin");
+        return false;
+      }
+    }
+  }
+  // Reject non-JSON bodies, but allow an omitted Content-Type for empty bodies.
+  if (server_.hasHeader("Content-Type")) {
+    String ct = server_.header("Content-Type");
+    if (ct.length() && ct.indexOf("application/json") < 0) {
+      sendError(415, "json_required");
+      return false;
+    }
+  }
+  return true;
+}
+
+bool WebApp::requireAuth() {
+  if (!auth_) {
+    sendError(500, "not_initialized");
+    return false;
+  }
+  if (server_.hasHeader("X-Session-Token")) {
+    if (auth_->validateToken(server_.header("X-Session-Token"))) return true;
+    sendError(401, "unauthorized");
+    return false;
+  }
+  // PIN fallback keeps curl and the bootstrap flow working. PIN failures are
+  // rate-limited by AuthManager.
+  String pin;
+  if (server_.hasHeader("X-Control-Pin")) pin = server_.header("X-Control-Pin");
+  if (pin.length() == 0) {
+    sendError(401, "unauthorized");
+    return false;
+  }
+  uint32_t retryAfterMs = 0;
+  const AuthManager::PinResult result = auth_->verifyPin(pin, clientIp(), retryAfterMs);
+  if (result == AuthManager::PinResult::Ok) return true;
+  if (result == AuthManager::PinResult::LockedOut) {
+    JsonDocument out;
+    out["ok"] = false;
+    out["error"] = "too_many_attempts";
+    out["retryAfterMs"] = retryAfterMs;
+    sendJson(429, out);
+    return false;
+  }
+  sendError(401, "unauthorized");
+  return false;
+}
+
+void WebApp::handleSession() {
+  if (!requireJsonRequest()) return;
+  if (!auth_) {
+    sendError(500, "not_initialized");
+    return;
+  }
+  JsonDocument body;
+  if (!readJsonBody(body)) {
+    sendError(400, "invalid_json");
+    return;
+  }
+  String pin = String((const char *)(body["pin"] | ""));
+  uint32_t retryAfterMs = 0;
+  String token;
+  String error;
+  if (!auth_->issueToken(pin, clientIp(), token, retryAfterMs, error)) {
+    JsonDocument out;
+    out["ok"] = false;
+    out["error"] = error;
+    if (retryAfterMs) out["retryAfterMs"] = retryAfterMs;
+    sendJson(error == "too_many_attempts" ? 429 : 401, out);
+    return;
+  }
+  JsonDocument out;
+  out["ok"] = true;
+  out["token"] = token;
+  out["expiresInMs"] = AuthManager::tokenTtlMs();
+  out["pinIsDefault"] = auth_->pinIsDefault();
+  sendJson(200, out);
+}
+
+void WebApp::handlePin() {
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
+  JsonDocument body;
+  if (!readJsonBody(body)) {
+    sendError(400, "invalid_json");
+    return;
+  }
+  String currentPin = String((const char *)(body["currentPin"] | ""));
+  String newPin = String((const char *)(body["newPin"] | ""));
+  uint32_t retryAfterMs = 0;
+  String error;
+  if (!auth_->changePin(currentPin, newPin, clientIp(), retryAfterMs, error)) {
+    JsonDocument out;
+    out["ok"] = false;
+    out["error"] = error;
+    if (retryAfterMs) out["retryAfterMs"] = retryAfterMs;
+    sendJson(error == "too_many_attempts" ? 429 : 400, out);
+    return;
+  }
+  JsonDocument out;
+  out["ok"] = true;
+  out["message"] = "pin_changed_relogin";
+  sendJson(200, out);
+}
+
+void WebApp::handleLock() {
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
+  auth_->lock("manual");
+  JsonDocument out;
+  out["ok"] = true;
+  sendJson(200, out);
+}
+
 void WebApp::handleWifiSave() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!status_ || !wifiPortal_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument doc;
   if (!readJsonBody(doc)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
 
@@ -101,7 +252,7 @@ void WebApp::handleWifiSave() {
   String pass = String((const char *)(doc["password"] | ""));
   ssid.trim();
   if (ssid.length() == 0) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"ssid_required\"}");
+    sendError(400, "ssid_required");
     return;
   }
 
@@ -125,14 +276,15 @@ void WebApp::handleWifiSave() {
 }
 
 void WebApp::handleWsClaim() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_ || !status_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -152,14 +304,15 @@ void WebApp::handleWsClaim() {
 }
 
 void WebApp::handleWsRelease() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -171,14 +324,15 @@ void WebApp::handleWsRelease() {
 }
 
 void WebApp::handleWsReleaseAll() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -192,14 +346,15 @@ void WebApp::handleWsReleaseAll() {
 }
 
 void WebApp::handleKey() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -214,14 +369,15 @@ void WebApp::handleKey() {
 }
 
 void WebApp::handleText() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -235,14 +391,15 @@ void WebApp::handleText() {
 }
 
 void WebApp::handleOutput() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_ || !status_ || !output_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String modeValue = String((const char *)(body["mode"] | ""));
@@ -265,21 +422,24 @@ void WebApp::handleOutput() {
 }
 
 void WebApp::handleCaptureState() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
   bool active = body["active"] | false;
   String err;
   if (!input_->claimClient(clientId, err)) {
-    JsonDocument out; out["ok"] = false; out["error"] = err;
+    JsonDocument out;
+    out["ok"] = false;
+    out["error"] = err;
     sendJson(err == "busy" ? 409 : 400, out);
     return;
   }
@@ -290,14 +450,15 @@ void WebApp::handleCaptureState() {
 }
 
 void WebApp::handleMouseMove() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -314,14 +475,15 @@ void WebApp::handleMouseMove() {
 }
 
 void WebApp::handleMouseButton() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
   if (!readJsonBody(body)) {
-    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    sendError(400, "invalid_json");
     return;
   }
   String clientId = String((const char *)(body["clientId"] | ""));
@@ -336,9 +498,15 @@ void WebApp::handleMouseButton() {
 }
 
 void WebApp::handleReset() {
-  if (!requirePin()) return;
+  if (!requireJsonRequest()) return;
+  if (!requireAuth()) return;
   if (!input_ || !status_) {
-    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    sendError(500, "not_initialized");
+    return;
+  }
+  if (!wifiPortal_) {
+    // Needed only for factory reset, but keep the handler's dependencies explicit.
+    sendError(500, "not_initialized");
     return;
   }
   JsonDocument body;
@@ -354,16 +522,15 @@ void WebApp::handleReset() {
     return;
   }
 
+  if (wipeWifi && auth_) auth_->factoryReset(*status_);
+
   JsonDocument out;
   out["ok"] = true;
   out["reset"] = wipeWifi ? "factory" : "session";
   if (wipeWifi) {
-    if (!wifiPortal_) {
-      sendError(500, "not_initialized");
-      return;
-    }
     wifiPortal_->clearCredentials(*status_);
     out["wifiCleared"] = true;
+    out["pinCleared"] = true;
     out["message"] = "credentials_cleared_rebooting_to_ap";
   }
   sendJson(200, out);
@@ -381,7 +548,7 @@ void WebApp::handleNotFound() {
     handleRoot();
     return;
   }
-  server_.send(404, "text/plain; charset=utf-8", "Not found");
+  sendError(404, "not_found");
 }
 
 void WebApp::sendError(int code, const char *error) {
@@ -391,24 +558,9 @@ void WebApp::sendError(int code, const char *error) {
   sendJson(code, out);
 }
 
-bool WebApp::requirePin() {
-  // Empty PIN disables the check (see Config::CONTROL_PIN).
-  if (Config::CONTROL_PIN == nullptr || Config::CONTROL_PIN[0] == '\0') return true;
-  String provided;
-  if (server_.hasHeader("X-Control-Pin")) provided = server_.header("X-Control-Pin");
-  if (provided.length() == 0) {
-    sendError(401, "pin_required");
-    return false;
-  }
-  if (!provided.equals(Config::CONTROL_PIN)) {
-    sendError(401, "bad_pin");
-    return false;
-  }
-  return true;
-}
-
 void WebApp::sendJson(int code, const JsonDocument &doc) {
   String out;
   serializeJson(doc, out);
+  applySecurityHeaders();
   server_.send(code, "application/json; charset=utf-8", out);
 }

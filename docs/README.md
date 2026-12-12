@@ -1,7 +1,7 @@
 # ESP32-S3 Keyboard Bridge (Plan / SSOT)
 
-> **Status:** v1 implemented, plus mouse, media keys, control PIN, OTA, soft-keyboard text,
-> desktop pointer capture, and USB/BLE dual output (v0.4.0, 2026-12-12).
+> **Status:** v1 implemented, plus mouse, media keys, PIN session auth with auto-lock, OTA, soft-keyboard text,
+> desktop pointer capture, and USB/BLE dual output (v0.5.0, 2026-12-12).
 >
 > **This file is the single source of truth (SSOT)** for goal, confirmed requirements, decisions, and open questions. Other docs should link here instead of duplicating requirements.
 
@@ -22,8 +22,8 @@ Delivered in this repository (PlatformIO, builds for both `esp32-s3-devkitc-1` a
   drag/tap fallback, and rAF-coalesced low-latency sending. BLE has no pan axis.
 - **Media keys**: volume/mute, play/pause/stop/next/prev, browser/launcher keys; real media keys work while capture box is focused, plus on-screen buttons. Sent over USB and/or BLE consumer control.
 - **Transport**: HTTP POST JSON endpoints rather than WebSocket. The planned WebSocket transport was replaced after Arduino-ESP32 3.x / WebSockets library header mismatches; single-controller claim/lock and heartbeat semantics were kept via `/api/ws/*`.
-- **Control PIN**: all mutating endpoints require `X-Control-Pin` (default `1234`, configurable in `include/config.h`). The header is registered with `WebServer::collectHeaders()` (Arduino-ESP32 drops custom headers by default).
-- **Reset**: UI + `POST /api/reset` for session reset (release all + drop controller) and factory reset (erase Wi-Fi, reboot to AP).
+- **Auth**: PIN unlock issues a short-lived session token (`POST /api/session`, `X-Session-Token`); `X-Control-Pin` is accepted as a fallback. PIN hash stored in NVS (`auth` namespace), change via `POST /api/pin`, lock via `POST /api/lock`, auto-lock after 10 minutes idle (`Config::AUTO_LOCK_MS`). Mutating endpoints also enforce Origin/Host checks and PIN rate limiting.
+- **Reset**: UI + `POST /api/reset` for session reset (release all + drop controller) and factory reset (erase Wi-Fi + stored PIN, reboot to AP).
 - **OTA**: ArduinoOTA over Wi-Fi once STA is connected (`esp32-kb.local:3232`, password `ankush007`); PlatformIO `esp32-s3-ota` env added.
 - **mDNS**: `http://esp32-kb.local/` when connected to STA.
 - **Device info**: status API/UI shows chip, uptime, free heap, OTA state, output route, and BLE state.
@@ -63,10 +63,10 @@ Build a prototype ESP32-S3 firmware + local web UI that lets a user type/press k
 
 ### Web UI / UX
 - Hosted by ESP32 on local network (plain **HTTP**)
-- **Click-to-capture** input area (keys captured only when capture box is focused/active)
+- Unified control surface for keyboard + mouse (click to arm; desktop pointer lock / touch drag; Esc releases mouse only)
 - **Single active client only** (reject additional clients with "busy")
-- **No password/auth for now**
-- Must show **connection status** (Wi-Fi, WS/client, USB/HID, capture state; optional last key/log)
+- **PIN auth + session token** (unlock/lock/change PIN; auto-lock after idle timeout)
+- Must show **connection status** (Wi-Fi, controller, USB HID, BLE, auth, capture/mouse/media state)
 
 ### Network / setup
 - Same LAN only (no internet/cloud)
@@ -123,6 +123,7 @@ How to identify (common generic boards):
 - 2026-12-12: Transport switched from WebSocket to HTTP POST JSON after ESP32 Arduino core 3.x/WebSockets build incompatibility; API and single-controller semantics preserved.
 - 2026-12-12: v0.3.0: soft-keyboard text via `POST /api/text`, desktop Pointer Lock mouse capture, rAF-coalesced mouse sending, Wi-Fi modem sleep disabled while connected.
 - 2026-12-12: v0.4.0: BLE HID (HOGP) composite keyboard + mouse + media, 3-way output route (`Both`/`USB only`/`Bluetooth only`) persisted in NVS, `POST /api/output`, BLE status in the API/UI, release-all on BLE disconnect.
+- 2026-12-12: v0.5.0: PIN auth hardened into session-token flow (`/api/session`, `/api/lock`, `/api/pin`), NVS-stored salted PBKDF2 PIN hash, 10-minute idle auto-lock, Origin/Host checks, rate limiting, and unified web control surface.
 - 2026-12-12: Assumed STA-retry-then-AP-fallback on disconnect (needs confirmation only if different behavior wanted).
 
 ## 7) Related docs (DRY)

@@ -3,6 +3,25 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-12
+
+### Added
+- PIN-backed web auth: `POST /api/session` exchanges the control PIN for a short-lived bearer token;
+  mutating endpoints accept `X-Session-Token` (or `X-Control-Pin` as a fallback for scripts).
+- Stored PIN hash in NVS (`auth` namespace) using salted PBKDF2-HMAC-SHA256; bootstrap default is
+  `Config::DEFAULT_PIN` (`1234`) until changed from the web UI.
+- `POST /api/pin` to change the PIN (requires current PIN) and `POST /api/lock` to lock the session.
+- Auto-lock after 10 minutes without input (`Config::AUTO_LOCK_MS`); lock/manual lock/token expiry
+  releases all HID inputs and drops the controller claim.
+- Basic auth hardening: per-IP PIN failure rate limiting, Origin/Host check for mutating JSON
+  requests, and security response headers on web/API responses.
+- Unified web control surface for keyboard + mouse, with explicit Unlock/Lock and default-PIN warning.
+
+### Changed
+- Factory reset now also erases the stored PIN/auth state and reboots into AP mode.
+- `/api/status` now reports `auth.locked`, `auth.pinIsDefault`, and `auth.autoLockMs`.
+- Firmware version is `0.5.0`.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added

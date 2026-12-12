@@ -19,6 +19,10 @@ struct StatusState {
   bool hidReady = false;
   bool otaReady = false;
   bool captureEnabled = false; // client-side focus state (reported/derived)
+  // Web auth state (PIN/token).
+  bool authLocked = true;
+  bool authPinIsDefault = true;
+  uint32_t authAutoLockMs = Config::AUTO_LOCK_MS;
   // Output routing (USB / Bluetooth) and BLE state.
   Config::OutputMode outputMode = Config::DEFAULT_OUTPUT_MODE;
   bool bleReady = false;

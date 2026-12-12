@@ -105,6 +105,7 @@ bool InputController::handleKeyEvent(const String &clientId, const String &event
   status_->lastKeyMs = millis();
   status_->wsClientConnected = true;
   lastSeenMs_ = millis();
+  lastInputMs_ = lastSeenMs_;
   return true;
 }
 
@@ -128,6 +129,7 @@ bool InputController::handleText(const String &clientId, const String &text, Str
   status_->lastKeyMs = millis();
   status_->wsClientConnected = true;
   lastSeenMs_ = millis();
+  lastInputMs_ = lastSeenMs_;
   return true;
 }
 
@@ -156,6 +158,7 @@ bool InputController::handleMouseMove(const String &clientId, int dx, int dy, in
   status_->lastKeyMs = millis();
   status_->wsClientConnected = true;
   lastSeenMs_ = millis();
+  lastInputMs_ = lastSeenMs_;
   return true;
 }
 
@@ -190,6 +193,7 @@ bool InputController::handleMouseButton(const String &clientId, const String &bu
   status_->lastKeyMs = millis();
   status_->wsClientConnected = true;
   lastSeenMs_ = millis();
+  lastInputMs_ = lastSeenMs_;
   return true;
 }
 
@@ -200,13 +204,14 @@ bool InputController::handleReleaseAll(const String &clientId, const char *reaso
   status_->lastKey = String("release_all(") + (reason ? reason : "manual") + ")";
   status_->lastKeyMs = millis();
   lastSeenMs_ = millis();
+  lastInputMs_ = lastSeenMs_;
   return true;
 }
 
 bool InputController::resetAll(const String &clientId, String &errorCode) {
   // Panic/reset path: always release every HID input, then drop whichever
-  // controller session is active (even if the caller lost its claim). The PIN
-  // check in the web layer is the authorization boundary.
+  // controller session is active (even if the caller lost its claim). The
+  // auth check in the web layer is the authorization boundary.
   (void)clientId;
   if (!hid_ || !status_) { errorCode = "not_ready"; return false; }
   releaseAllInputs();
@@ -214,6 +219,16 @@ bool InputController::resetAll(const String &clientId, String &errorCode) {
   status_->lastKey = "reset_all";
   status_->lastKeyMs = millis();
   return true;
+}
+
+void InputController::lockSession(const char *reason) {
+  releaseAllInputs();
+  clearController(reason, false);
+  if (status_) {
+    status_->captureEnabled = false;
+    status_->lastKey = String("release_all(") + (reason ? reason : "lock") + ")";
+    status_->lastKeyMs = millis();
+  }
 }
 
 void InputController::onCaptureState(const String &clientId, bool active) {

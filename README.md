@@ -6,7 +6,7 @@ LE, or both — no drivers, no software on the host.
 
 [![build](https://github.com/kumarankush-gh/esp32-s3-usb-bridge/actions/workflows/build.yml/badge.svg)](https://github.com/kumarankush-gh/esp32-s3-usb-bridge/actions/workflows/build.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![version](https://img.shields.io/badge/version-0.4.0-informational.svg)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.5.0-informational.svg)](CHANGELOG.md)
 [![platform](https://img.shields.io/badge/platform-ESP32--S3-orange.svg)](https://www.espressif.com/en/products/socs/esp32-s3)
 
 > **Status:** working prototype, single-user, trusted-LAN only. Not hardened for the open internet.
@@ -26,10 +26,11 @@ LE, or both — no drivers, no software on the host.
 | **Bluetooth HID** | HID over GATT (HOGP) with keyboard, 5-button mouse, and media; default name `ESP32 KB Bridge` |
 | **Web UI** | Served from the ESP32 itself; embedded HTML/CSS/JS, no build step |
 | **Wi-Fi setup** | Captive-style AP mode on first boot, then STA with NVS-stored credentials |
-| **Control PIN** | All mutating API calls require an `X-Control-Pin` header |
+| **Control PIN + session auth** | PIN unlock issues a short-lived session token; mutating API calls require auth |
+| **Auto-lock** | Session locks after 10 minutes without input, or manually from the UI |
 | **Single controller** | One browser owns input at a time; others get `busy` |
-| **Safety releases** | Inputs are released on blur, page hide, timeout, BLE disconnect, or on demand |
-| **Reset** | Session reset (release inputs + drop claim) and factory reset (erase Wi-Fi, reboot to AP) |
+| **Safety releases** | Inputs are released on blur, page hide, timeout, auth lock, BLE disconnect, or on demand |
+| **Reset** | Session reset (release inputs + drop claim) and factory reset (erase Wi-Fi + PIN, reboot to AP) |
 | **OTA updates** | ArduinoOTA over Wi-Fi (`esp32-kb.local:3232`) |
 
 ---
@@ -98,15 +99,13 @@ Choose how input reaches the target:
 ### 4. Control it
 
 1. Open the web UI from a second device on the same network.
-2. Enter the control PIN (default `1234`) and click **Save PIN**.
-3. Tap/click the **"Click here to capture keyboard"** box. On desktop, type with your keyboard; on
-   Android/iOS the on-screen keyboard opens and typed or pasted text is forwarded to the target.
-4. In the **Mouse / Trackpad** card, click the pad on a desktop to capture the pointer (move, click
-   and scroll with your real mouse; press **Esc** to release). On touch, drag to move, tap to
-   left-click, and use the wheel buttons.
-5. Use the **Output Route** selector to send input to USB, Bluetooth, or both. Switching releases
+2. Enter the control PIN (bootstrap default `1234`) and click **Unlock**.
+3. Click the unified control surface once to arm keyboard + mouse. On desktop, type or capture the
+   mouse from the same surface; press **Esc** to release only the mouse, or click outside to end
+   the session. On touch, drag to move and use **Type** for the on-screen keyboard.
+4. Use the **Output Route** selector to send input to USB, Bluetooth, or both. Switching releases
    all pressed inputs first.
-6. Use **Release All Inputs** if anything sticks.
+5. Use **Release All**, **Lock**, or **Reset Session** if you need to stop or recover.
 
 ---
 
@@ -125,21 +124,27 @@ Choose how input reaches the target:
 
 ---
 
-## Control PIN
+## Control PIN and session auth
 
-Every mutating endpoint requires the header `X-Control-Pin`. The UI stores the PIN in that
-browser's `localStorage` (`kb_pin`).
+Mutating API endpoints require authentication. The web UI unlocks with the PIN via
+`POST /api/session`, stores the returned short-lived token in `localStorage` (`kb_token`), and sends
+it as `X-Session-Token`.
+
+For scripts/curl, you can also send `X-Control-Pin` directly to mutating endpoints (PIN fallback).
+`GET /api/status` is open.
 
 ```cpp
 // include/config.h
-constexpr const char *CONTROL_PIN = "1234";  // "" disables the check (not recommended)
+constexpr const char *DEFAULT_PIN = "1234";                 // bootstrap PIN until changed
+constexpr uint32_t AUTO_LOCK_MS = 10UL * 60UL * 1000UL;     // idle auto-lock
 ```
 
-Missing header → `401 {"ok":false,"error":"pin_required"}`. Wrong value → `401 ... "bad_pin"`.
+The live PIN is stored as a salted PBKDF2-HMAC-SHA256 hash in NVS (`auth` namespace). It can be
+changed from the web UI (`POST /api/pin`) and is erased on factory reset.
 
-> **Note:** Arduino-ESP32's `WebServer` does not collect custom headers by default.
-> `WebApp::begin()` registers `X-Control-Pin` with `collectHeaders()`; without that, every request
-> looks header-less and fails with `pin_required`.
+Auth failures: missing/expired auth -> `401 {"ok":false,"error":"unauthorized"}` (or
+`pin_required`/`bad_pin` for direct PIN auth), too many bad PIN attempts ->
+`429 {"ok":false,"error":"too_many_attempts","retryAfterMs":...}`.
 
 ---
 
@@ -148,7 +153,7 @@ Missing header → `401 {"ok":false,"error":"pin_required"}`. Wrong value → `4
 | Button | What it does |
 | --- | --- |
 | **Reset Session** | Releases all keyboard/mouse/media inputs and drops the active controller claim. The page reconnects automatically. Safe to use anytime. |
-| **Factory Reset** | Everything above **plus** erases the saved Wi-Fi credentials from NVS and reboots into AP mode. Also clears the browser's saved PIN and client id. |
+| **Factory Reset** | Everything above **plus** erases saved Wi-Fi credentials and the stored PIN from NVS, then reboots into AP mode. Also clears browser session state (token/client id). |
 
 Both are backed by `POST /api/reset` (`{clientId, wipeWifi}`).
 
@@ -156,13 +161,16 @@ Both are backed by `POST /api/reset` (`{clientId, wipeWifi}`).
 
 ## HTTP API
 
-Base URL is `http://<device-ip>/` (port 80). Requests are JSON; all `/api/*` endpoints **except**
-`/api/status` require `X-Control-Pin`.
+Base URL is `http://<device-ip>/` (port 80). Requests are JSON. `GET /api/status` is open.
+All other `/api/*` endpoints require auth (`X-Session-Token`, or `X-Control-Pin` as a PIN fallback).
 
 | Method | Path | Body | Notes |
 | --- | --- | --- | --- |
 | `GET` | `/` | — | Web UI |
 | `GET` | `/api/status` | — | Status snapshot (open, no PIN) |
+| `POST` | `/api/session` | `{pin}` | Unlock and return a short-lived session token |
+| `POST` | `/api/lock` | `{}` | Lock the session (releases inputs) |
+| `POST` | `/api/pin` | `{currentPin, newPin}` | Change PIN (locks and invalidates tokens) |
 | `POST` | `/api/wifi` | `{ssid, password}` | Save credentials and reconnect |
 | `POST` | `/api/output` | `{mode:"both"\|"usb"\|"ble"}` | Select output route; releases all inputs first. Persists in NVS |
 | `POST` | `/api/ws/claim` | `{clientId}` | Become the controller (`409 busy` if taken) |
@@ -175,40 +183,29 @@ Base URL is `http://<device-ip>/` (port 80). Requests are JSON; all `/api/*` end
 | `POST` | `/api/capture_state` | `{clientId, active}` | Tells the device whether the capture box is focused |
 | `POST` | `/api/reset` | `{clientId, wipeWifi}` | `wipeWifi:true` erases Wi-Fi and reboots to AP |
 
-Example — press and release `A`:
+Example — unlock, then press and release `A` (token auth):
 
 ```bash
+TOKEN=$(curl -s -X POST http://esp32-kb.local/api/session \
+  -H 'Content-Type: application/json' \
+  -d '{"pin":"1234"}' | python -c "import sys,json; print(json.load(sys.stdin)['token'])")
+
 curl -s -X POST http://esp32-kb.local/api/key \
   -H 'Content-Type: application/json' \
-  -H 'X-Control-Pin: 1234' \
+  -H "X-Session-Token: $TOKEN" \
   -d '{"clientId":"demo","event":"down","code":"KeyA"}'
 
 curl -s -X POST http://esp32-kb.local/api/key \
   -H 'Content-Type: application/json' \
-  -H 'X-Control-Pin: 1234' \
+  -H "X-Session-Token: $TOKEN" \
   -d '{"clientId":"demo","event":"up","code":"KeyA"}'
 ```
 
-Example — mouse click:
+For quick scripts, `X-Control-Pin: 1234` also works in place of `X-Session-Token`.
 
-```bash
-curl -s -X POST http://esp32-kb.local/api/mouse/button \
-  -H 'Content-Type: application/json' \
-  -H 'X-Control-Pin: 1234' \
-  -d '{"clientId":"demo","button":"left","action":"click"}'
-```
-
-Example — type text (soft-keyboard transport):
-
-```bash
-curl -s -X POST http://esp32-kb.local/api/text \
-  -H 'Content-Type: application/json' \
-  -H 'X-Control-Pin: 1234' \
-  -d '{"clientId":"demo","text":"Hello, world!\n"}'
-```
-
-Errors are `{"ok":false,"error":"<code>"}`. Common codes: `pin_required`, `bad_pin`, `busy`,
-`invalid_json`, `not_controller`, `not_ready`, `empty_text`, `text_too_long`, `bad_output_mode`.
+Errors are `{"ok":false,"error":"<code>"}`. Common codes: `unauthorized`, `bad_pin`,
+`too_many_attempts`, `busy`, `invalid_json`, `not_controller`, `not_ready`, `empty_text`,
+`text_too_long`, `bad_output_mode`, `pin_length`, `bad_current_pin`.
 
 `GET /api/status` includes `hid.ready`, `output.mode`/`output.usb`/`output.ble`, and BLE state under
 `ble` (`ready`, `connected`, `advertising`, `name`, `address`).
@@ -218,12 +215,12 @@ Example — switch to Bluetooth-only output and back to both:
 ```bash
 curl -s -X POST http://esp32-kb.local/api/output \
   -H 'Content-Type: application/json' \
-  -H 'X-Control-Pin: 1234' \
+  -H "X-Session-Token: $TOKEN" \
   -d '{"mode":"ble"}'
 
 curl -s -X POST http://esp32-kb.local/api/output \
   -H 'Content-Type: application/json' \
-  -H 'X-Control-Pin: 1234' \
+  -H "X-Session-Token: $TOKEN" \
   -d '{"mode":"both"}'
 ```
 
@@ -248,10 +245,10 @@ The OTA environment uses `espota` and releases all HID inputs before an update s
 
 ## Troubleshooting
 
-**UI says "PIN required. Enter the control PIN…"**
-- You are likely running firmware older than `0.2.0`. Check the Notes card for the version.
-- Hard-reload the page (**Ctrl+F5**) — old UI is cached client-side.
-- Re-enter the PIN and click **Save PIN**.
+**UI says "Session expired. Unlock again." / locked**
+- The session token expired or the device auto-locked after 10 minutes without input.
+- Re-enter the PIN and click **Unlock**.
+- If you see "default PIN is active", change it from the Security card.
 
 **Android on-screen keyboard does not open, or typed text does nothing**
 - Tap directly inside the dashed capture box; the keyboard opens only for the focused text sink.
@@ -296,27 +293,26 @@ The OTA environment uses `espota` and releases all HID inputs before an update s
 
 ## Security
 
-This is a **soft-PIN** device that speaks **plain HTTP**. Anyone who can reach the device and knows
-the PIN can type on the target machine.
+This device speaks **plain HTTP** on a trusted LAN and gates control with a PIN-backed session.
 
-Before real use, change all defaults in `include/config.h`:
+Before real use, change all defaults in `include/config.h` and in `platformio.ini` OTA auth:
 
 ```cpp
 AP_PASS       = "ankush007";  // Wi-Fi AP password
-CONTROL_PIN   = "1234";       // web/API control PIN
+DEFAULT_PIN   = "1234";       // bootstrap control PIN (change in web UI after boot)
 OTA_PASSWORD  = "ankush007";  // OTA password (also in platformio.ini --auth)
 ```
 
 Use it only on a **trusted LAN**. Do not port-forward the device. Treat it like a remote keyboard
-plugged into your computer — because that is exactly what it is.
+plugged into your computer - because that is exactly what it is.
 
 Bluetooth pairing currently uses **Just Works** (no BLE PIN/passkey) with bonding and LE Secure
 Connections. Anyone in radio range can attempt to pair, so only enable Bluetooth output where that is
 acceptable; a future version can add a BLE passkey/security gate.
 
-Known limitations (v1): US layout only, relative mouse only, one controller at a time, no TLS, no
-per-device token, no BLE passkey. Soft-keyboard input is limited to printable ASCII. Horizontal pan
-is USB-only.
+Known limitations (v1): US layout only, relative mouse only, one controller at a time, no TLS,
+no BLE passkey. The web session token is short-lived but still plain-HTTP; treat the LAN as trusted.
+Soft-keyboard input is limited to printable ASCII. Horizontal pan is USB-only.
 
 Wi-Fi modem sleep is disabled once the device connects to your network to keep mouse latency low;
 expect slightly higher idle power draw. BLE and Wi-Fi share the radio, so heavy traffic on one may
@@ -329,6 +325,7 @@ slightly affect the other.
 ```
 src/
   main.cpp              boot, wiring, status loop, OTA
+  auth.cpp              PIN hash (NVS), session tokens, auto-lock, rate limiting
   ble_hid.cpp           BLE HID (HOGP) device, composite report map, advertising
   hid_devices.cpp       composite USB HID device instances
   hid_output.cpp        output route (Both/USB/BLE) + NVS persistence
@@ -336,10 +333,11 @@ src/
   hid_mouse.cpp         relative movement, buttons, wheel
   hid_media.cpp         consumer/media key mapping
   input_controller.cpp  single-controller claim + validated actions
-  web_app.cpp           HTTP routes and JSON handlers
+  web_app.cpp           HTTP routes, auth gate, and JSON handlers
   wifi_portal.cpp       AP/STA state machine + NVS credentials
 include/
-  config.h              pins, defaults, PIN, OTA, BLE name, output mode, timings
+  config.h              pins, defaults, PIN/auth, OTA, BLE name, output mode, timings
+  auth.h                PIN/session auth interface
   web_ui.h              embedded web UI (HTML/CSS/JS)
   ...
 docs/
@@ -357,7 +355,7 @@ Further design notes live in [`docs/README.md`](docs/README.md) and
 - Layout support / key remapping (non-US layouts)
 - Absolute pointer / touchpad mapping and more media keys
 - BLE passkey/LESC gate instead of Just Works, plus per-host management
-- Stronger auth (per-device token instead of a shared PIN)
+- Optional TLS / stronger transport security for non-trusted LANs
 - Diagnostics page and structured logs
 - Optional WebSocket transport for lower latency
 

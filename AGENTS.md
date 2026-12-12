@@ -10,10 +10,10 @@ This repo is an ESP32-S3 USB/Bluetooth HID bridge (keyboard + mouse + media) con
 
 ## Read first
 
-- `README.md` â€” user-facing behavior, setup, API, security notes.
-- `CHANGELOG.md` â€” released/recorded changes (keep in sync with behavior changes).
-- `docs/README.md` and `docs/implementation-plan.md` â€” design/decision record.
-- `include/config.h` â€” firmware version and device defaults.
+- `README.md` — user-facing behavior, setup, API, security notes.
+- `CHANGELOG.md` — released/recorded changes (keep in sync with behavior changes).
+- `docs/README.md` and `docs/implementation-plan.md` — design/decision record.
+- `include/config.h` — firmware version and device defaults.
 
 ## Project snapshot
 
@@ -23,8 +23,8 @@ This repo is an ESP32-S3 USB/Bluetooth HID bridge (keyboard + mouse + media) con
 - **Bluetooth output:** BLE HID over GATT (HOGP), composite keyboard + mouse + media; Just Works + bonding, name `Config::BLE_DEVICE_NAME`.
 - **Output routing:** `Both` (default) / `USB only` / `Bluetooth only`, persisted in NVS; one mapping/state model fans out to both transports.
 - **Transport:** plain HTTP JSON on a trusted LAN (no TLS, no WebSocket), plus BLE HID for output.
-- **Auth:** soft control PIN via `X-Control-Pin` on mutating endpoints.
-- **UI:** single embedded page in `include/web_ui.h` (HTML/CSS/JS string), served by firmware.
+- **Auth:** PIN unlock issues a short-lived session token (`X-Session-Token`); `X-Control-Pin` is accepted as a fallback. PIN hash stored in NVS; auto-lock after idle timeout.
+- **UI:** single embedded page in `include/web_ui.h` (HTML/CSS/JS string), served by firmware. Unified keyboard+mouse control surface with unlock/lock/change-PIN controls.
 
 ## Repo structure
 
@@ -37,11 +37,12 @@ include/             Public headers, config, embedded web UI
   hid_*.h            HID device interfaces
   input_controller.h Controller/session logic
   web_app.h          HTTP route surface
+  auth.h             PIN/session auth
   wifi_portal.h      Wi-Fi/AP/STA state machine
   status.h           Shared status state
 src/                 Firmware implementation
   main.cpp           Boot/wiring/loop, OTA hooks
-  web_app.cpp        HTTP handlers + PIN gate + JSON responses
+  web_app.cpp        HTTP handlers + auth gate + JSON responses
   input_controller.cpp  Single-controller claim/validation/action dispatch + output mode
   ble_hid.cpp        BLE HOGP device, composite report map, advertising/connect state
   hid_output.cpp     Output route (Both/USB/BLE) + NVS persistence
@@ -49,6 +50,7 @@ src/                 Firmware implementation
   hid_mouse.cpp      Relative mouse movement/buttons/wheel (USB and/or BLE)
   hid_media.cpp      Consumer/media key mapping (USB and/or BLE)
   hid_devices.cpp    Composite USB HID device instances (construction order matters)
+  auth.cpp           PIN hash, session tokens, auto-lock, rate limiting
   wifi_portal.cpp    AP/STA transitions, NVS credentials, mDNS
 platformio.ini       Build envs and board/build flags
 ```
@@ -57,7 +59,8 @@ platformio.ini       Build envs and board/build flags
 
 Keep responsibilities separated; do not blur layers.
 
-- **`web_app` (transport layer):** parse/validate HTTP input, enforce PIN, return JSON errors. No HID logic here.
+- **`web_app` (transport layer):** parse/validate HTTP input, enforce auth/session rules, return JSON errors. No HID logic here.
+- **`auth` (auth layer):** PIN hash storage (NVS), token issuance/validation, lock/auto-lock, and PIN rate limiting. No HID/Wi-Fi logic.
 - **`input_controller` (domain/control layer):** owns the single-controller session, heartbeat/claim rules, input validation, and calls HID devices. No HTTP/Wi-Fi details here.
 - **`hid_*` (device layer):** HID mappings and report behavior only. No web/Wi-Fi knowledge. One mapping/pressed-state model; `hid_output` decides whether USB and/or BLE receive a report.
 - **`ble_hid` (output backend):** BLE stack, GATT/HOGP setup, advertising, connection flags, report notifications. No browser/HTTP logic.
@@ -72,7 +75,7 @@ When adding a feature, follow the existing path: UI/API contract -> `web_app` ro
 - **DRY (always):** do not duplicate logic, mappings, protocol strings, validation rules, or defaults. Reuse existing helpers/constants; centralize shared behavior. If the same rule appears twice, extract or reference a single source of truth.
 - **KISS:** prefer the smallest correct change. This is a single-user embedded prototype.
 - **Consistency:** match existing naming, formatting, file layout, and error-code style (`{"ok":false,"error":"..."}`).
-- **Safety first:** never leave keys/buttons stuck. Preserve/reuse release-all paths for blur, page hide, BLE disconnect, output-route switch, timeout, reset, and OTA start.
+- **Safety first:** never leave keys/buttons stuck. Preserve/reuse release-all paths for blur, page hide, BLE disconnect, output-route switch, timeout, reset, auth lock, and OTA start.
 - **Validate inputs:** check client/session ownership, required fields, supported codes/actions, and size/range limits before acting.
 - **No secrets in logs:** do not log Wi-Fi passwords, PINs, OTA passwords, or raw typed text content.
 - **Embedded constraints:** avoid blocking the main loop; keep handlers short; be mindful of RAM/flash and ESP32 single-core/network timing.
