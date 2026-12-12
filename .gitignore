@@ -1,0 +1,22 @@
+# PlatformIO build artifacts
+.pio/
+build/
+.cache/
+
+# IDE state (keep extension recommendations)
+.vscode/*
+!.vscode/extensions.json
+*.code-workspace
+.clangd/
+
+# Build outputs
+*.bin
+*.elf
+*.map
+*.hex
+*.log
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
