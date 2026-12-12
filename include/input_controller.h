@@ -1,0 +1,39 @@
+#pragma once
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include "config.h"
+#include "hid_keyboard.h"
+#include "hid_media.h"
+#include "hid_mouse.h"
+#include "status.h"
+
+class InputController {
+public:
+  void begin(HidKeyboard &hid, HidMouse &mouse, HidMedia &media, StatusState &status);
+  void loop();
+  bool claimClient(const String &clientId, String &errorCode);
+  bool releaseClient(const String &clientId);
+  bool isController(const String &clientId) const;
+  bool handleKeyEvent(const String &clientId, const String &event, const String &code, String &errorCode);
+  bool handleMouseMove(const String &clientId, int dx, int dy, int wheel, int pan, String &errorCode);
+  bool handleMouseButton(const String &clientId, const String &button, const String &action, String &errorCode);
+  bool handleReleaseAll(const String &clientId, const char *reason, String &errorCode);
+  bool resetAll(const String &clientId, String &errorCode);
+  void onCaptureState(const String &clientId, bool active);
+  void fillStatus(JsonDocument &doc) const;
+  bool hasController() const { return hasController_; }
+
+private:
+  void clearController(const char *reason, bool releaseKeys);
+  void releaseAllInputs();
+  bool anyInputPressed() const;
+
+  HidKeyboard *hid_ = nullptr;
+  HidMouse *mouse_ = nullptr;
+  HidMedia *media_ = nullptr;
+  StatusState *status_ = nullptr;
+  bool hasController_ = false;
+  String controllerId_;
+  uint32_t lastSeenMs_ = 0;
+};
