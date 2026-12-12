@@ -1,0 +1,117 @@
+# ESP32-S3 USB Keyboard Bridge (Plan / SSOT)
+
+> **Status:** v1 implemented, plus mouse, media keys, control PIN and OTA (2026-12-12).  
+> **This file is the single source of truth (SSOT)** for goal, confirmed requirements, decisions, and open questions. Other docs should link here instead of duplicating requirements.
+
+## 0) Implementation status (2026-12-12)
+
+Delivered in this repository (PlatformIO, builds for both `esp32-s3-devkitc-1` and `esp32-s3-ota`):
+
+- **Composite USB HID**: keyboard + relative mouse + consumer/media control (HID-only, CDC disabled).
+- **Keyboard**: full US map, keydown/keyup, modifiers, stuck-key safety.
+- **Mouse**: relative move (split into HID-sized reports), left/right/middle/back/forward, wheel/pan, drag-hold, tap-to-click trackpad UI.
+- **Media keys**: volume/mute, play/pause/stop/next/prev, browser/launcher keys; real media keys work while capture box is focused, plus on-screen buttons.
+- **Transport**: HTTP POST JSON endpoints rather than WebSocket. The planned WebSocket transport was replaced after Arduino-ESP32 3.x / WebSockets library header mismatches; single-controller claim/lock and heartbeat semantics were kept via `/api/ws/*`.
+- **Control PIN**: all mutating endpoints require `X-Control-Pin` (default `1234`, configurable in `include/config.h`). The header is registered with `WebServer::collectHeaders()` (Arduino-ESP32 drops custom headers by default).
+- **Reset**: UI + `POST /api/reset` for session reset (release all + drop controller) and factory reset (erase Wi-Fi, reboot to AP).
+- **OTA**: ArduinoOTA over Wi-Fi once STA is connected (`esp32-kb.local:3232`, password `ankush007`); PlatformIO `esp32-s3-ota` env added.
+- **mDNS**: `http://esp32-kb.local/` when connected to STA.
+- **Device info**: status API/UI shows chip, uptime, free heap, OTA state.
+- **Arduino IDE path**: flat sketch copy in `esp32_s3_keyboard_bridge/` kept in sync (no duplicate `main.cpp`/`ino`).
+- **Debug env**: intentionally not added (user decision).
+
+## 1) Goal
+Build a prototype ESP32-S3 firmware + local web UI that lets a user type/press keys in a browser (Device B) and forwards those keystrokes to Device A as **real USB keyboard input**.
+
+### Example flow
+1. ESP32-S3 is physically connected to **Device A** over USB-C (data + power).
+2. ESP32-S3 connects to Wi-Fi network `abc` (station mode).
+3. **Device B** is on the same Wi-Fi (`abc`) and opens a webpage hosted by the ESP32-S3.
+4. User types/presses keys in a **click-to-capture** box on that webpage.
+5. ESP32-S3 sends corresponding USB HID keyboard events to Device A.
+
+## 2) Confirmed requirements (user)
+
+### Hardware / target
+- Board: **ESP32-S3 N16R8 (USB-C), generic** (has **2 USB ports**; user unsure which to use — see §4)
+- ESP32 connected to Device A via **USB**
+- USB-C used for **both power and data** (Device A powers ESP32)
+
+### Device A (controlled device)
+- Must work with: **Linux, Windows, Android**
+- Android will use **OTG adapter** and act as USB host
+- Input type seen by Device A: **real keyboard input** (USB HID keyboard)
+
+### Input scope
+- Keyboard: **emulate complete keyboard** (standard keys)
+- Key event model: **keydown + keyup** (recommended; supports modifiers/combos/hold)
+- Layout: **US (default) only** for v1
+- Mouse: **not now**, but design should allow adding later
+- Media/consumer keys: **later**
+- Delivery style: **live key capture** (as keys are pressed)
+- Latency: **instant if possible**
+
+### Web UI / UX
+- Hosted by ESP32 on local network (plain **HTTP**)
+- **Click-to-capture** input area (keys captured only when capture box is focused/active)
+- **Single active client only** (reject additional clients with "busy")
+- **No password/auth for now**
+- Must show **connection status** (Wi-Fi, WS/client, USB/HID, capture state; optional last key/log)
+
+### Network / setup
+- Same LAN only (no internet/cloud)
+- Wi-Fi must be **configurable on webpage**
+- First-time setup via **AP mode**
+- AP credentials (v1): **SSID:** `esp32 keyboard` / **Password:** `ankush007`
+- After saving Wi-Fi credentials: connect to STA (reboot or restart networking)
+- If STA disconnects later: **retry STA; fall back to AP config mode after timeout** (assumed default; confirm if you prefer STA-only retry forever)
+- **mDNS:** maybe/add if easy (recommended: `esp32-kb.local`)
+
+### Software preferences / constraints
+- Framework: **any** (Arduino / ESP-IDF / PlatformIO acceptable)
+- Language: **any**
+- Web assets: **any** (embedded in firmware or SPIFFS/LittleFS)
+- USB mode: **HID-only USB** for prototype (no USB serial composite)
+- Scope: **first prototype**, but structure should be **clean/extensible for production-ready evolution**
+
+## 3) Finalized design decisions (v1)
+
+- **Firmware baseline (recommended):** Arduino-ESP32 on PlatformIO (fastest prototype path). ESP-IDF + TinyUSB is acceptable alternative.
+- **USB:** ESP32-S3 native USB OTG in **USB HID Keyboard** mode only.
+- **Transport:** WebSocket for low-latency live key events + status; HTTP for page/config endpoints.
+- **Client policy:** first WebSocket client becomes controller; others get `busy` and are rejected; controller disconnect releases all keys.
+- **Key mapping:** browser `code` + `keydown`/`keyup` -> HID usage map (US layout). Maintain pressed-key set to prevent stuck/repeat issues and support `release_all`.
+- **Safety:** send/release all pressed keys on WS disconnect, capture blur, page `visibilitychange`/`pagehide`, and server-side heartbeat timeout.
+- **Config storage:** Wi-Fi credentials in NVS (Preferences/NVS). 
+- **Web assets:** embedded static assets for v1 (simplest); can move to LittleFS later.
+- **Status model:** AP/STA mode, STA connected/disconnected, IP, WS client connected/busy, USB HID ready (best-effort), capture active.
+
+## 4) Critical hardware note (which USB port to use)
+The user has a generic ESP32-S3 board with **2 USB-C ports** and is unsure which one to plug into Device A.
+
+**Use the ESP32-S3 native USB (OTG) port for Device A/HID.** The other port is usually a USB-to-UART port for flashing/logs and will **not** act as a USB keyboard.
+
+How to identify (common generic boards):
+- **Native USB / OTG port** labels: `USB`, `OTG`, `NATIVE USB`, sometimes `USB-OTG` (often connected directly to ESP32-S3 GPIO19/20 internally).
+- **UART port** labels: `UART`, `COM`, `USB-SERIAL`, `CH340`, `CP210x`.
+- If unlabeled: test safely by plugging one port into a PC and checking whether it enumerates as the expected device when HID firmware is flashed; prefer the port marked USB/OTG on silkscreen.
+- **For this project:** plug the **native USB/OTG port** into Device A (this also provides power). Use the UART port only for development flashing/logs if needed during build (but v1 runtime is HID-only).
+
+**Plan note:** implementation should include a short README note and serial boot log message (during development builds) indicating HID mode; but final v1 is HID-only.
+
+## 5) Open questions / assumptions (small)
+- **Assumption (from "yup", please confirm if wrong):** on STA Wi-Fi drop, retry STA for ~30-60s then fall back to AP mode; after boot, prefer saved STA.
+- **Board exact pinout/port labeling unknown:** first bring-up step must confirm correct USB port.
+- **Android host power:** some phones may limit power via OTG; if unstable, use powered OTG/hub (hardware issue, not firmware).
+
+## 6) Decisions log
+- 2026-12-12: User confirmed core requirements (see §2).
+- 2026-12-12: User confirmed: generic 2-port board (port unknown), Android OTG host, keydown+keyup, US only, full standard keys (media later), click-to-capture box, reject busy client, AP=`esp32 keyboard`/`ankush007`, HID-only USB.
+- 2026-12-12: User prioritized: (1) add mouse, then media keys; ignore keymap options for now; (2) control PIN (debug env not required, OTA can be added); (3) follow recommendations.
+- 2026-12-12: Transport switched from WebSocket to HTTP POST JSON after ESP32 Arduino core 3.x/WebSockets build incompatibility; API and single-controller semantics preserved.
+- 2026-12-12: Assumed STA-retry-then-AP-fallback on disconnect (needs confirmation only if different behavior wanted).
+
+## 7) Related docs (DRY)
+- `research-notes.md` - validation notes/risks/checklist (no requirement duplication)
+- `architecture-options.md` - architecture options/tradeoffs
+- `implementation-plan.md` - step-by-step build plan, protocol draft, acceptance tests
