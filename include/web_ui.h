@@ -34,11 +34,16 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     button.secondary { background:transparent; color:inherit; }
     button:disabled { opacity:.6; cursor:not-allowed; }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
-    #captureBox { margin-top:8px; min-height: 140px; border:2px dashed #5a6aa3; border-radius: 12px; padding:14px; outline:none; background: rgba(127,127,127,.04); }
+    #captureBox { position:relative; margin-top:8px; min-height: 140px; border:2px dashed #5a6aa3; border-radius: 12px; padding:14px; outline:none; background: rgba(127,127,127,.04); }
     #captureBox.active { border-color: var(--ok); background: rgba(47,191,113,.08); }
     #captureBox.inactive { border-color: var(--warn); }
-    .mousepad { margin-top:10px; height: 170px; border:2px dashed #5a6aa3; border-radius: 12px; display:flex; align-items:center; justify-content:center; background: rgba(127,127,127,.04); touch-action:none; user-select:none; cursor:crosshair; }
-    .mousepad.dragging { border-color: var(--ok); background: rgba(47,191,113,.08); }
+    /* Transparent text sink: focusing a real editable element is what raises
+       the soft keyboard on Android. Text/selection stay invisible. */
+    #kbSink { position:absolute; inset:0; width:100%; height:100%; box-sizing:border-box; margin:0; padding:14px; border:0; outline:none; resize:none; background:transparent; color:transparent; caret-color:transparent; font-size:16px; line-height:1.4; z-index:1; }
+    #captureBox > .capContent { position:relative; z-index:2; pointer-events:none; }
+    .mousepad { margin-top:10px; height: 170px; border:2px dashed #5a6aa3; border-radius: 12px; display:flex; align-items:center; justify-content:center; text-align:center; padding:8px; background: rgba(127,127,127,.04); touch-action:none; user-select:none; cursor:crosshair; }
+    .mousepad.dragging, .mousepad.locked { border-color: var(--ok); background: rgba(47,191,113,.08); }
+    .mousepad.locked { cursor:none; }
     .mousebtn.held { background: var(--ok); border-color: var(--ok); color:#fff; }
     .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .85rem; }
     #log { margin-top:10px; max-height: 180px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:8px; background: rgba(0,0,0,.08); }
@@ -63,11 +68,14 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
           <div class="pill"><span class="k">Media Key</span><span id="media">-</span></div>
         </div>
 
-        <p class="small" style="margin:10px 0 6px;">Click the box below to capture keys. Only while focused/active will keystrokes be sent. Press <span class="mono">Esc</span> is also captured.</p>
-        <div id="captureBox" class="inactive" tabindex="0">
-          <b id="captureLabel">Click here to capture keyboard</b>
-          <div class="small" id="captureHint">Focus this box, then type. Use the button below to release all keys if needed.</div>
-          <div class="small" style="margin-top:8px;">Last event: <span class="mono" id="lastEvent">none</span></div>
+        <p class="small" style="margin:10px 0 6px;">Click the box below to capture keys. On Android this opens the on-screen keyboard. Only while focused/active will keystrokes be sent. <span class="mono">Esc</span> is also captured.</p>
+        <div id="captureBox" class="inactive">
+          <textarea id="kbSink" rows="1" inputmode="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Keyboard capture"></textarea>
+          <div class="capContent">
+            <b id="captureLabel">Click here to capture keyboard</b>
+            <div class="small" id="captureHint">Focus this box, then type. Use the button below to release all keys if needed.</div>
+            <div class="small" style="margin-top:8px;">Last event: <span class="mono" id="lastEvent">none</span></div>
+          </div>
         </div>
         <div class="row">
           <button id="releaseBtn" class="secondary" type="button">Release All Inputs</button>
@@ -132,9 +140,9 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 
     <div class="card">
       <h2>Mouse / Trackpad</h2>
-      <div class="small">Drag inside the pad to move the pointer. A quick tap sends a left click. Hold the Left/Right/Middle buttons for drag actions, or scroll with the wheel actions.</div>
+      <div class="small">On desktop, click the pad to capture the mouse: move, click and scroll with your real mouse, then press <span class="mono">Esc</span> to release. On touch, drag to move, tap for a left click, and use the wheel buttons.</div>
       <div id="mousePad" class="mousepad">
-        <span class="small">Drag here to move &bull; tap for left click</span>
+        <span class="small" id="padHint">Click to capture mouse &bull; Esc to release &bull; tap for left click</span>
       </div>
       <div class="row">
         <button id="mouseLeft" class="secondary mousebtn" type="button">Left</button>
@@ -146,8 +154,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       </div>
       <div class="row">
         <label for="mouseSpeed" class="small" style="margin:0;">Pointer speed</label>
-        <input id="mouseSpeed" type="range" min="0.5" max="3" step="0.25" value="1.5" style="flex:1; max-width:240px;" />
-        <span class="small" id="mouseSpeedVal">1.5x</span>
+        <input id="mouseSpeed" type="range" min="0.5" max="4" step="0.25" value="2" style="flex:1; max-width:240px;" />
+        <span class="small" id="mouseSpeedVal">2x</span>
       </div>
     </div>
   </div>
@@ -158,8 +166,9 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   const modeEl = $('mode'), wifiEl = $('wifi'), wsEl = $('ws'), hidEl = $('hid');
   const mouseEl = $('mouse'), mediaEl = $('media');
   const captureBox = $('captureBox'), captureLabel = $('captureLabel'), captureHint = $('captureHint');
+  const kbSink = $('kbSink');
   const lastEventEl = $('lastEvent'), pressedEl = $('pressed'), logEl = $('log'), wifiMsg = $('wifiMsg');
-  const mousePad = $('mousePad'), mouseStatusEl = $('mouseStatus'), pinMsg = $('pinMsg');
+  const mousePad = $('mousePad'), mouseStatusEl = $('mouseStatus'), pinMsg = $('pinMsg'), padHint = $('padHint');
   let ws = null;
   let wsConnected = false;
   let captureActive = false;
@@ -167,6 +176,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   let reconnectTimer = null;
   let manualClose = false;
   let busyRejected = false;
+  let recentPhysicalKey = { code: '', at: 0 };
 
   const pinInput = $('pin');
   pinInput.value = localStorage.getItem('kb_pin') || '1234';
@@ -326,15 +336,20 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   function shouldCaptureEvent(e) {
     if (!captureActive) return false;
     if (!wsConnected) return false;
-    // Avoid capturing when typing into form fields
     const t = e.target;
+    // The capture textarea is our own sink, not a form field to ignore.
+    if (t === kbSink) return true;
+    // Avoid capturing when typing into form fields
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return false;
-    // Allow page refresh shortcuts only when not in capture? we capture while active; user can unfocus first.
     return true;
   }
 
   function onKey(e, eventType) {
     if (!shouldCaptureEvent(e)) return;
+    // Android soft keyboards report keyCode 229 (or an empty/unidentified
+    // code) and commit the actual characters through input events. Let the
+    // IME write into the textarea; beforeinput forwards it as text.
+    if (e.keyCode === 229 || !e.code || e.code === 'Unidentified') return;
     // Prevent browser default to make capture box behave like a keyboard sink.
     e.preventDefault();
     e.stopPropagation();
@@ -347,6 +362,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
       }
       pressedLocal.add(code);
       renderPressed();
+      recentPhysicalKey = { code, at: performance.now() };
     } else {
       pressedLocal.delete(code);
       renderPressed();
@@ -367,13 +383,100 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     lastEventEl.textContent = `${eventType} ${code}${e.repeat ? ' (repeat)' : ''}`;
   }
 
-  captureBox.addEventListener('focus', () => setCaptureActive(true));
-  captureBox.addEventListener('click', () => captureBox.focus());
-  captureBox.addEventListener('blur', () => setCaptureActive(false));
+  kbSink.addEventListener('focus', () => {
+    setCaptureActive(true);
+    // On phones, bring the box above the soft keyboard.
+    if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
+      try { kbSink.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { kbSink.scrollIntoView(); }
+    }
+  });
+  kbSink.addEventListener('blur', () => setCaptureActive(false));
+  captureBox.addEventListener('click', () => { if (document.activeElement !== kbSink) kbSink.focus(); });
 
   // Capture on window so keys like Tab are caught when the box is focused.
   window.addEventListener('keydown', (e) => onKey(e, 'down'), { capture: true });
   window.addEventListener('keyup', (e) => onKey(e, 'up'), { capture: true });
+
+  // ---------------- Soft-keyboard text path ----------------
+  // Physical keyboards keep using /api/key with real KeyboardEvent.code.
+  // IMEs (Android Gboard/SwiftKey) hand us characters instead, so we forward
+  // them as text and let the device map them to US-layout HID reports.
+  let composing = false;
+  let pendingText = '';
+  let textSending = false;
+
+  function normalizeText(str) {
+    return String(str || '').replace(/\r\n?/g, '\n');
+  }
+
+  function enqueueText(str) {
+    const clean = normalizeText(str);
+    if (!clean || !wsConnected) return;
+    pendingText += clean;
+    flushText();
+  }
+
+  function flushText() {
+    if (textSending || !pendingText || !wsConnected) return;
+    // Keep under InputController's 128-character request cap.
+    const chunk = pendingText.slice(0, 120);
+    pendingText = pendingText.slice(chunk.length);
+    textSending = true;
+    postJson('/api/text', { clientId, text: chunk })
+      .catch((e) => {
+        if (e && (e.code === 'not_found' || /^HTTP 404/.test(e.message || ''))) {
+          captureHint.textContent = 'This firmware is too old for soft-keyboard input. Update to firmware v0.3.0 or newer.';
+          log('Text input unavailable: update firmware');
+          pendingText = '';
+          return;
+        }
+        handleSessionError(e);
+      })
+      .finally(() => {
+        textSending = false;
+        if (pendingText) flushText();
+      });
+  }
+
+  function sendKeyTap(code) {
+    send({ type: 'key', event: 'down', code });
+    setTimeout(() => send({ type: 'key', event: 'up', code }), 40);
+  }
+
+  kbSink.addEventListener('compositionstart', () => { composing = true; });
+  kbSink.addEventListener('compositionend', (e) => {
+    composing = false;
+    enqueueText(e.data || kbSink.value || '');
+    kbSink.value = '';
+  });
+  kbSink.addEventListener('beforeinput', (e) => {
+    if (!captureActive || !wsConnected) return;
+    if (composing) return;
+    const type = e.inputType || '';
+    if (type === 'insertText' || type === 'insertReplacementText') {
+      if (e.data) enqueueText(e.data);
+    } else if (type === 'insertLineBreak' || type === 'insertParagraph') {
+      if (recentPhysicalKey.code === 'Enter' && performance.now() - recentPhysicalKey.at < 250) return;
+      enqueueText('\n');
+    } else if (type === 'deleteContentBackward' || type === 'deleteWordBackward' || type === 'deleteSoftLineBackward') {
+      if (recentPhysicalKey.code === 'Backspace' && performance.now() - recentPhysicalKey.at < 250) return;
+      enqueueText('\b');
+    } else if (type === 'deleteContentForward' || type === 'deleteWordForward' || type === 'deleteSoftLineForward') {
+      sendKeyTap('Delete');
+    }
+  });
+  // Paste does not carry text in InputEvent.data; read the clipboard directly
+  // and prevent the sink from growing.
+  kbSink.addEventListener('paste', (e) => {
+    if (!captureActive || !wsConnected) return;
+    e.preventDefault();
+    const text = (e.clipboardData && (e.clipboardData.getData('text/plain') || e.clipboardData.getData('text'))) || '';
+    if (text) enqueueText(text);
+  });
+  kbSink.addEventListener('input', () => {
+    // Keep the sink empty so repeated IME commits don't resend old text.
+    if (!composing) kbSink.value = '';
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) sendReleaseAll('page_hidden');
@@ -384,10 +487,13 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   // ---------------- Mouse / trackpad ----------------
   let pendingDx = 0, pendingDy = 0, pendingWheel = 0, mouseSending = false;
   let drag = null, tapInfo = null;
+  let pointerLocked = false, pointerLockFailed = false;
+  let rafPending = false;
   const mouseButtonsDown = new Set();
-  const MOUSE_SEND_MS = 40;
-  let mouseSpeed = parseFloat(localStorage.getItem('kb_mouse_speed') || '1.5');
-  if (!isFinite(mouseSpeed) || mouseSpeed <= 0) mouseSpeed = 1.5;
+  // Maps MouseEvent.button -> /api/mouse/button names.
+  const BUTTON_MAP = { 0: 'left', 1: 'middle', 2: 'right', 3: 'back', 4: 'forward' };
+  let mouseSpeed = parseFloat(localStorage.getItem('kb_mouse_speed') || '2');
+  if (!isFinite(mouseSpeed) || mouseSpeed <= 0) mouseSpeed = 2;
 
   function renderMouseButtons() {
     mouseStatusEl.textContent = 'Buttons: ' + (mouseButtonsDown.size ? Array.from(mouseButtonsDown).join(', ') : 'none');
@@ -407,8 +513,18 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     setTimeout(() => mouseButton(button, 'up'), 40);
   }
 
+  // Coalesce all movement that arrives between frames into a single request,
+  // then flush again as soon as the previous request completes. This keeps
+  // latency low without flooding the single-connection ESP32 server.
+  function scheduleMouse() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(flushMouse);
+  }
+
   function flushMouse() {
-    if (mouseSending) return;
+    rafPending = false;
+    if (mouseSending) return; // completion handler re-schedules if needed
     if (!wsConnected) { pendingDx = pendingDy = pendingWheel = 0; return; }
     const dx = Math.round(pendingDx), dy = Math.round(pendingDy), wheel = Math.round(pendingWheel);
     if (!dx && !dy && !wheel) return;
@@ -418,25 +534,147 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     mouseSending = true;
     postJson('/api/mouse/move', { clientId, dx, dy, wheel })
       .catch(handleSessionError)
-      .finally(() => { mouseSending = false; });
+      .finally(() => {
+        mouseSending = false;
+        if (pendingDx || pendingDy || pendingWheel) scheduleMouse();
+      });
   }
-  setInterval(flushMouse, MOUSE_SEND_MS);
+
+  function resetPendingMouse() { pendingDx = pendingDy = pendingWheel = 0; }
 
   function releaseDrag() {
     drag = null;
     mousePad.classList.remove('dragging');
   }
 
+  function padIdleHint() {
+    padHint.textContent = pointerLockFailed
+      ? 'Pointer lock blocked - hold and drag to move (tap = left click)'
+      : 'Click to capture mouse \u2022 Esc to release \u2022 tap for left click';
+  }
+
+  function exitPointerLock() {
+    try { if (document.pointerLockElement) document.exitPointerLock(); } catch {}
+  }
+
+  function onPointerLockLost() {
+    pointerLocked = false;
+    mousePad.classList.remove('locked');
+    padIdleHint();
+    resetPendingMouse();
+    releaseDrag();
+    tapInfo = null;
+    // Release any remote buttons that were held via the physical mouse.
+    const held = Array.from(mouseButtonsDown);
+    mouseButtonsDown.clear();
+    renderMouseButtons();
+    held.forEach((b) => mouseButton(b, 'up'));
+  }
+
+  function onPointerLockChange() {
+    const gained = document.pointerLockElement === mousePad;
+    if (gained) {
+      pointerLocked = true;
+      resetPendingMouse();
+      releaseDrag();
+      tapInfo = null;
+      mousePad.classList.add('locked');
+      padHint.innerHTML = 'Mouse captured \u2022 move / click / scroll with your mouse \u2022 <b>Esc</b> to release';
+      log('Mouse captured (Esc to release)');
+    } else if (pointerLocked) {
+      onPointerLockLost();
+      log('Mouse released');
+    }
+  }
+
+  function requestCapture() {
+    if (typeof mousePad.requestPointerLock !== 'function') {
+      pointerLockFailed = true;
+      return false;
+    }
+    try {
+      const req = mousePad.requestPointerLock({ unadjustedMovement: true });
+      // Chrome returns a Promise; older engines fire pointerlockerror instead.
+      if (req && typeof req.catch === 'function') {
+        req.catch(() => {
+          // Some platforms reject unadjustedMovement; retry with defaults.
+          try {
+            const retry = mousePad.requestPointerLock();
+            if (retry && typeof retry.catch === 'function') {
+              retry.catch(() => {
+                pointerLockFailed = true;
+                padIdleHint();
+                log('Pointer lock blocked; using hold-and-drag');
+              });
+            }
+          } catch {
+            pointerLockFailed = true;
+          }
+        });
+      }
+      return true;
+    } catch {
+      pointerLockFailed = true;
+      return false;
+    }
+  }
+
+  document.addEventListener('pointerlockchange', onPointerLockChange);
+  document.addEventListener('pointerlockerror', () => {
+    pointerLockFailed = true;
+    pointerLocked = false;
+    mousePad.classList.remove('locked');
+    padIdleHint();
+    log('Pointer lock unavailable; using hold-and-drag');
+  });
+
   mousePad.addEventListener('pointerdown', (e) => {
     if (!wsConnected) { log('Controller not connected'); return; }
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    e.preventDefault();
+    // While locked, mouse buttons are handled by the document listeners so
+    // that the pad hint stays inert.
+    if (pointerLocked) return;
+    if (e.pointerType === 'mouse') {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      // First click acquires the lock; it is not forwarded as a remote click.
+      if (!pointerLockFailed && document.pointerLockElement !== mousePad && requestCapture()) return;
+    } else {
+      e.preventDefault();
+    }
     try { mousePad.setPointerCapture(e.pointerId); } catch {}
     drag = { x: e.clientX, y: e.clientY, moved: 0 };
     tapInfo = { t: performance.now() };
     mousePad.classList.add('dragging');
   });
 
+  // Desktop: pointer-locked relative movement (cursor never reaches an edge).
+  document.addEventListener('mousemove', (e) => {
+    if (!pointerLocked) return;
+    if (!e.movementX && !e.movementY) return;
+    pendingDx += e.movementX * mouseSpeed;
+    pendingDy += e.movementY * mouseSpeed;
+    scheduleMouse();
+  });
+
+  // Desktop: the physical mouse buttons drive the remote buttons while locked.
+  document.addEventListener('mousedown', (e) => {
+    if (!pointerLocked) return;
+    const b = BUTTON_MAP[e.button];
+    if (!b) return;
+    e.preventDefault();
+    if (mouseButtonsDown.has(b)) return;
+    mouseButton(b, 'down');
+  });
+  document.addEventListener('mouseup', (e) => {
+    if (!pointerLocked) return;
+    const b = BUTTON_MAP[e.button];
+    if (!b) return;
+    e.preventDefault();
+    if (!mouseButtonsDown.has(b)) return;
+    mouseButton(b, 'up');
+  });
+
+  // Touch / unlocked desktop fallback: drag inside the pad.
   mousePad.addEventListener('pointermove', (e) => {
     if (!drag) return;
     const mx = e.clientX - drag.x;
@@ -446,6 +684,7 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     drag.moved += Math.abs(mx) + Math.abs(my);
     drag.x = e.clientX;
     drag.y = e.clientY;
+    scheduleMouse();
   });
 
   function endDrag() {
@@ -458,11 +697,20 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   mousePad.addEventListener('pointerup', endDrag);
   mousePad.addEventListener('pointercancel', () => { releaseDrag(); tapInfo = null; });
   mousePad.addEventListener('contextmenu', (e) => e.preventDefault());
-  mousePad.addEventListener('wheel', (e) => {
-    if (!wsConnected) return;
+
+  document.addEventListener('contextmenu', (e) => { if (pointerLocked) e.preventDefault(); });
+  document.addEventListener('wheel', (e) => {
+    if (!pointerLocked) return;
     e.preventDefault();
     pendingWheel += e.deltaY > 0 ? 1 : -1;
-    flushMouse();
+    scheduleMouse();
+  }, { passive: false });
+
+  mousePad.addEventListener('wheel', (e) => {
+    if (pointerLocked || !wsConnected) return;
+    e.preventDefault();
+    pendingWheel += e.deltaY > 0 ? 1 : -1;
+    scheduleMouse();
   }, { passive: false });
 
   function bindHoldButton(el, button) {
@@ -476,13 +724,13 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
   bindHoldButton($('mouseRight'), 'right');
   bindHoldButton($('mouseMiddle'), 'middle');
 
-  $('wheelUp').addEventListener('click', () => { pendingWheel += 3; flushMouse(); });
-  $('wheelDown').addEventListener('click', () => { pendingWheel -= 3; flushMouse(); });
+  $('wheelUp').addEventListener('click', () => { pendingWheel += 3; scheduleMouse(); });
+  $('wheelDown').addEventListener('click', () => { pendingWheel -= 3; scheduleMouse(); });
 
   const speedEl = $('mouseSpeed'), speedVal = $('mouseSpeedVal');  speedEl.value = String(mouseSpeed);
   speedVal.textContent = mouseSpeed + 'x';
   speedEl.addEventListener('input', () => {
-    mouseSpeed = parseFloat(speedEl.value) || 1;
+    mouseSpeed = parseFloat(speedEl.value) || 2;
     localStorage.setItem('kb_mouse_speed', String(mouseSpeed));
     speedVal.textContent = mouseSpeed + 'x';
   });
@@ -523,7 +771,11 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
     pendingDx = pendingDy = pendingWheel = 0;
     drag = null;
     tapInfo = null;
-    mousePad.classList.remove('dragging');
+    pendingText = '';
+    if (document.pointerLockElement) exitPointerLock();
+    pointerLocked = false;
+    mousePad.classList.remove('dragging', 'locked');
+    padIdleHint();
   }
 
   async function resetDevice(wipeWifi) {
@@ -591,6 +843,8 @@ const char INDEX_HTML[] PROGMEM = R"HTML(
 
   // Initial status fetch (works even before controller claim)
   async function pollStatus() {
+    // Mouse input has priority: don't queue status requests in front of deltas.
+    if (pointerLocked || mouseSending) return;
     try {
       const r = await fetch('/api/status', { cache: 'no-store' });
       if (r.ok) {

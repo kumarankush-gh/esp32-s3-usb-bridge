@@ -1,6 +1,7 @@
 # ESP32-S3 USB Keyboard Bridge (Plan / SSOT)
 
-> **Status:** v1 implemented, plus mouse, media keys, control PIN and OTA (2026-12-12).  
+> **Status:** v1 implemented, plus mouse, media keys, control PIN, OTA, soft-keyboard text and
+> desktop pointer capture (v0.3.0, 2026-12-12).  
 > **This file is the single source of truth (SSOT)** for goal, confirmed requirements, decisions, and open questions. Other docs should link here instead of duplicating requirements.
 
 ## 0) Implementation status (2026-12-12)
@@ -9,7 +10,11 @@ Delivered in this repository (PlatformIO, builds for both `esp32-s3-devkitc-1` a
 
 - **Composite USB HID**: keyboard + relative mouse + consumer/media control (HID-only, CDC disabled).
 - **Keyboard**: full US map, keydown/keyup, modifiers, stuck-key safety.
-- **Mouse**: relative move (split into HID-sized reports), left/right/middle/back/forward, wheel/pan, drag-hold, tap-to-click trackpad UI.
+- **Soft keyboard**: transparent text sink raises the Android/iOS keyboard; IME/`beforeinput`
+  characters and pastes go to `POST /api/text` (printable US ASCII).
+- **Mouse**: relative move (split into HID-sized reports), left/right/middle/back/forward, wheel/pan,
+  Desktop Pointer Lock capture (real mouse move/click/scroll, `Esc` to release) with a touch
+  drag/tap fallback, and rAF-coalesced low-latency sending.
 - **Media keys**: volume/mute, play/pause/stop/next/prev, browser/launcher keys; real media keys work while capture box is focused, plus on-screen buttons.
 - **Transport**: HTTP POST JSON endpoints rather than WebSocket. The planned WebSocket transport was replaced after Arduino-ESP32 3.x / WebSockets library header mismatches; single-controller claim/lock and heartbeat semantics were kept via `/api/ws/*`.
 - **Control PIN**: all mutating endpoints require `X-Control-Pin` (default `1234`, configurable in `include/config.h`). The header is registered with `WebServer::collectHeaders()` (Arduino-ESP32 drops custom headers by default).
@@ -17,7 +22,7 @@ Delivered in this repository (PlatformIO, builds for both `esp32-s3-devkitc-1` a
 - **OTA**: ArduinoOTA over Wi-Fi once STA is connected (`esp32-kb.local:3232`, password `ankush007`); PlatformIO `esp32-s3-ota` env added.
 - **mDNS**: `http://esp32-kb.local/` when connected to STA.
 - **Device info**: status API/UI shows chip, uptime, free heap, OTA state.
-- **Arduino IDE path**: flat sketch copy in `esp32_s3_keyboard_bridge/` kept in sync (no duplicate `main.cpp`/`ino`).
+- **Repo layout**: the Git repository is the source of truth; no separate Arduino IDE flat copy is tracked.
 - **Debug env**: intentionally not added (user decision).
 
 ## 1) Goal
@@ -78,7 +83,7 @@ Build a prototype ESP32-S3 firmware + local web UI that lets a user type/press k
 
 - **Firmware baseline (recommended):** Arduino-ESP32 on PlatformIO (fastest prototype path). ESP-IDF + TinyUSB is acceptable alternative.
 - **USB:** ESP32-S3 native USB OTG in **USB HID Keyboard** mode only.
-- **Transport:** WebSocket for low-latency live key events + status; HTTP for page/config endpoints.
+- **Transport:** HTTP POST JSON for live key/mouse/text events + status; HTTP for page/config endpoints (the planned WebSocket transport was dropped for build compatibility).
 - **Client policy:** first WebSocket client becomes controller; others get `busy` and are rejected; controller disconnect releases all keys.
 - **Key mapping:** browser `code` + `keydown`/`keyup` -> HID usage map (US layout). Maintain pressed-key set to prevent stuck/repeat issues and support `release_all`.
 - **Safety:** send/release all pressed keys on WS disconnect, capture blur, page `visibilitychange`/`pagehide`, and server-side heartbeat timeout.
@@ -109,6 +114,7 @@ How to identify (common generic boards):
 - 2026-12-12: User confirmed: generic 2-port board (port unknown), Android OTG host, keydown+keyup, US only, full standard keys (media later), click-to-capture box, reject busy client, AP=`esp32 keyboard`/`ankush007`, HID-only USB.
 - 2026-12-12: User prioritized: (1) add mouse, then media keys; ignore keymap options for now; (2) control PIN (debug env not required, OTA can be added); (3) follow recommendations.
 - 2026-12-12: Transport switched from WebSocket to HTTP POST JSON after ESP32 Arduino core 3.x/WebSockets build incompatibility; API and single-controller semantics preserved.
+- 2026-12-12: v0.3.0: soft-keyboard text via `POST /api/text`, desktop Pointer Lock mouse capture, rAF-coalesced mouse sending, Wi-Fi modem sleep disabled while connected.
 - 2026-12-12: Assumed STA-retry-then-AP-fallback on disconnect (needs confirmation only if different behavior wanted).
 
 ## 7) Related docs (DRY)

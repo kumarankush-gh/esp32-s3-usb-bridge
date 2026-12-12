@@ -23,6 +23,7 @@ private:
   void handleWsRelease();
   void handleWsReleaseAll();
   void handleKey();
+  void handleText();
   void handleMouseMove();
   void handleMouseButton();
   void handleCaptureState();

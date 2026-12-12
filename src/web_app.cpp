@@ -13,6 +13,7 @@ void WebApp::begin(StatusState &status, WifiPortal &wifiPortal, HidKeyboard &hid
   server_.on("/api/ws/release", HTTP_POST, [this]() { handleWsRelease(); });
   server_.on("/api/ws/release_all", HTTP_POST, [this]() { handleWsReleaseAll(); });
   server_.on("/api/key", HTTP_POST, [this]() { handleKey(); });
+  server_.on("/api/text", HTTP_POST, [this]() { handleText(); });
   server_.on("/api/mouse/move", HTTP_POST, [this]() { handleMouseMove(); });
   server_.on("/api/mouse/button", HTTP_POST, [this]() { handleMouseButton(); });
   server_.on("/api/capture_state", HTTP_POST, [this]() { handleCaptureState(); });
@@ -195,6 +196,27 @@ void WebApp::handleKey() {
   String code = String((const char *)(body["code"] | ""));
   String err;
   bool ok = input_->handleKeyEvent(clientId, event, code, err);
+  JsonDocument out;
+  out["ok"] = ok;
+  if (!ok) out["error"] = err;
+  sendJson(ok ? 200 : (err == "busy" ? 409 : 400), out);
+}
+
+void WebApp::handleText() {
+  if (!requirePin()) return;
+  if (!input_) {
+    server_.send(500, "application/json", "{\"ok\":false,\"error\":\"not_initialized\"}");
+    return;
+  }
+  JsonDocument body;
+  if (!readJsonBody(body)) {
+    server_.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_json\"}");
+    return;
+  }
+  String clientId = String((const char *)(body["clientId"] | ""));
+  String text = String((const char *)(body["text"] | ""));
+  String err;
+  bool ok = input_->handleText(clientId, text, err);
   JsonDocument out;
   out["ok"] = ok;
   if (!ok) out["error"] = err;

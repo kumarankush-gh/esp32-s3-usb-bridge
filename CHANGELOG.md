@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- Android/iOS soft keyboard support: the capture box now focuses a transparent text sink, so the
+  on-screen keyboard opens. IME/`beforeinput`/composition text is forwarded to the new
+  `POST /api/text` endpoint (printable US ASCII, `\n`/`\t`/`\b`, paste included).
+- `HidKeyboard::typeText()` with a US char-to-key table and per-key press/release timing.
+- Desktop pointer capture on the mouse pad (Pointer Lock): move/click/scroll with the real mouse;
+  `Esc` releases. First click only acquires capture. Falls back to hold-and-drag when blocked.
+- Mouse movement is now coalesced per animation frame and re-flushed as soon as the previous
+  request finishes (removed the fixed 40 ms send timer); default pointer speed is 2x, max 4x.
+- Status polling pauses while the pointer is captured or a mouse request is in flight.
+
+### Fixed
+- Mouse input stopped at the pad edge on desktop (movement now uses `movementX`/`movementY`).
+- Jitter/lag from the 40 ms batching timer and Wi-Fi modem sleep (`WiFi.setSleep(false)` after
+  connecting).
+- Android typing was swallowed because `keydown` with `keyCode 229`/empty `code` was
+  `preventDefault()`-ed before the IME could commit text.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

@@ -89,6 +89,29 @@ bool InputController::handleKeyEvent(const String &clientId, const String &event
   return true;
 }
 
+bool InputController::handleText(const String &clientId, const String &text, String &errorCode) {
+  if (!claimClient(clientId, errorCode)) return false;
+  if (!hid_ || !status_) { errorCode = "not_ready"; return false; }
+  if (text.length() == 0) {
+    errorCode = "empty_text";
+    return false;
+  }
+  if (text.length() > kMaxTextLength) {
+    errorCode = "text_too_long";
+    return false;
+  }
+  if (!hid_->typeText(text)) {
+    errorCode = "text_failed";
+    return false;
+  }
+
+  status_->lastKey = "text";
+  status_->lastKeyMs = millis();
+  status_->wsClientConnected = true;
+  lastSeenMs_ = millis();
+  return true;
+}
+
 bool InputController::handleMouseMove(const String &clientId, int dx, int dy, int wheel, int pan, String &errorCode) {
   if (!claimClient(clientId, errorCode)) return false;
   if (!mouse_ || !status_) { errorCode = "not_ready"; return false; }

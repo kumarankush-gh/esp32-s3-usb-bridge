@@ -6,7 +6,7 @@ the host.
 
 [![build](https://github.com/kumarankush-gh/esp32-s3-usb-bridge/actions/workflows/build.yml/badge.svg)](https://github.com/kumarankush-gh/esp32-s3-usb-bridge/actions/workflows/build.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![version](https://img.shields.io/badge/version-0.2.0-informational.svg)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.3.0-informational.svg)](CHANGELOG.md)
 [![platform](https://img.shields.io/badge/platform-ESP32--S3-orange.svg)](https://www.espressif.com/en/products/socs/esp32-s3)
 
 > **Status:** working prototype, single-user, trusted-LAN only. Not hardened for the open internet.
@@ -18,7 +18,8 @@ the host.
 | Feature | Details |
 | --- | --- |
 | **Keyboard** | Full US-layout typing via browser `keydown`/`keyup`, including modifiers, arrows, function keys, and shortcuts |
-| **Mouse** | Relative pointer movement, drag, scroll, and 5 buttons (left/right/middle/back/forward) from a trackpad-style pad |
+| **Soft keyboard** | On phones/tablets the capture box raises the on-screen keyboard; typed text (including paste) is sent through `/api/text` |
+| **Mouse** | Desktop click-to-capture (Pointer Lock) with real mouse move/click/scroll; touch drag fallback, 5 buttons (left/right/middle/back/forward) |
 | **Media keys** | Volume ±, mute, play/pause, previous, next (USB consumer control) |
 | **Composite HID** | Keyboard + mouse + consumer control in **one** USB device |
 | **Web UI** | Served from the ESP32 itself; embedded HTML/CSS/JS, no build step |
@@ -86,8 +87,11 @@ keyboard/mouse/consumer device.
 
 1. Open the web UI from a second device on the same network.
 2. Enter the control PIN (default `1234`) and click **Save PIN**.
-3. Click the **"Click here to capture keyboard"** box and type — keys go to the target.
-4. Use the **Mouse / Trackpad** card for pointer, clicks, drag, and scroll.
+3. Tap/click the **"Click here to capture keyboard"** box. On desktop, type with your keyboard; on
+   Android/iOS the on-screen keyboard opens and typed or pasted text is forwarded to the target.
+4. In the **Mouse / Trackpad** card, click the pad on a desktop to capture the pointer (move, click
+   and scroll with your real mouse; press **Esc** to release). On touch, drag to move, tap to
+   left-click, and use the wheel buttons.
 5. Use **Release All Inputs** if anything sticks.
 
 ---
@@ -135,6 +139,7 @@ Base URL is `http://<device-ip>/` (port 80). Requests are JSON; all `/api/*` end
 | `POST` | `/api/ws/release` | `{clientId}` | Give up control |
 | `POST` | `/api/ws/release_all` | `{clientId, reason}` | Release every held key/button |
 | `POST` | `/api/key` | `{clientId, event:"down"\|"up", code}` | `code` is a browser `KeyboardEvent.code` (e.g. `KeyA`, `ShiftLeft`, `ArrowUp`) or a media code such as `AudioVolumeUp` |
+| `POST` | `/api/text` | `{clientId, text}` | Types printable US-layout text; `\n` = Enter, `\t` = Tab, `\b` = Backspace; max 128 chars per request |
 | `POST` | `/api/mouse/move` | `{clientId, dx, dy, wheel, pan}` | Relative movement |
 | `POST` | `/api/mouse/button` | `{clientId, button, action}` | `button`: `left`\|`right`\|`middle`\|`back`\|`forward`; `action`: `down`\|`up`\|`click` |
 | `POST` | `/api/capture_state` | `{clientId, active}` | Tells the device whether the capture box is focused |
@@ -163,8 +168,17 @@ curl -s -X POST http://esp32-kb.local/api/mouse/button \
   -d '{"clientId":"demo","button":"left","action":"click"}'
 ```
 
+Example — type text (soft-keyboard transport):
+
+```bash
+curl -s -X POST http://esp32-kb.local/api/text \
+  -H 'Content-Type: application/json' \
+  -H 'X-Control-Pin: 1234' \
+  -d '{"clientId":"demo","text":"Hello, world!\n"}'
+```
+
 Errors are `{"ok":false,"error":"<code>"}`. Common codes: `pin_required`, `bad_pin`, `busy`,
-`invalid_json`, `not_controller`, `not_ready`.
+`invalid_json`, `not_controller`, `not_ready`, `empty_text`, `text_too_long`.
 
 ---
 
@@ -188,9 +202,20 @@ The OTA environment uses `espota` and releases all HID inputs before an update s
 ## Troubleshooting
 
 **UI says "PIN required. Enter the control PIN…"**
-- You are likely running firmware older than `0.2.0`. Check the Notes card for `v0.2.0`.
+- You are likely running firmware older than `0.2.0`. Check the Notes card for the version.
 - Hard-reload the page (**Ctrl+F5**) — old UI is cached client-side.
 - Re-enter the PIN and click **Save PIN**.
+
+**Android on-screen keyboard does not open, or typed text does nothing**
+- Tap directly inside the dashed capture box; the keyboard opens only for the focused text sink.
+- If the hint says the firmware is too old, update to `v0.3.0` or newer — soft-keyboard text uses
+  the new `POST /api/text` endpoint.
+- Non-US characters and emoji cannot be typed on a US layout and are skipped.
+
+**Desktop pointer stops at the mouse-pad edge**
+- Click the pad once to capture the pointer; the cursor is hidden until you press **Esc**.
+- If the browser blocks Pointer Lock (some kiosk/embedded browsers), the pad falls back to
+  hold-and-drag: keep the left button down while dragging inside the pad.
 
 **Target does not see a keyboard/mouse**
 - Confirm you used the **native USB/OTG** port, not UART.
@@ -229,7 +254,10 @@ Use it only on a **trusted LAN**. Do not port-forward the device. Treat it like 
 plugged into your computer — because that is exactly what it is.
 
 Known limitations (v1): US layout only, relative mouse only, one controller at a time, no TLS, no
-per-device token.
+per-device token. Soft-keyboard input is limited to printable ASCII.
+
+Wi-Fi modem sleep is disabled once the device connects to your network to keep mouse latency low;
+expect slightly higher idle power draw.
 
 ---
 
@@ -239,7 +267,7 @@ per-device token.
 src/
   main.cpp              boot, wiring, status loop, OTA
   hid_devices.cpp       composite USB HID device instances
-  hid_keyboard.cpp      browser key code -> HID report (US layout)
+  hid_keyboard.cpp      browser key code -> HID report (US layout) + text typing
   hid_mouse.cpp         relative movement, buttons, wheel
   hid_media.cpp         consumer/media key mapping
   input_controller.cpp  single-controller claim + validated actions

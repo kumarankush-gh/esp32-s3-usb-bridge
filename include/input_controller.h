@@ -16,6 +16,7 @@ public:
   bool releaseClient(const String &clientId);
   bool isController(const String &clientId) const;
   bool handleKeyEvent(const String &clientId, const String &event, const String &code, String &errorCode);
+  bool handleText(const String &clientId, const String &text, String &errorCode);
   bool handleMouseMove(const String &clientId, int dx, int dy, int wheel, int pan, String &errorCode);
   bool handleMouseButton(const String &clientId, const String &button, const String &action, String &errorCode);
   bool handleReleaseAll(const String &clientId, const char *reason, String &errorCode);
@@ -25,6 +26,7 @@ public:
   bool hasController() const { return hasController_; }
 
 private:
+  static constexpr size_t kMaxTextLength = 128;
   void clearController(const char *reason, bool releaseKeys);
   void releaseAllInputs();
   bool anyInputPressed() const;

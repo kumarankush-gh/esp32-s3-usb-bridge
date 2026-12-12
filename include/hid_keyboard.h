@@ -16,6 +16,9 @@ public:
   bool isSupportedCode(const String &code) const;
   KeyActionResult pressCode(const String &code);
   KeyActionResult releaseCode(const String &code);
+  // Types printable US-layout ASCII. '\n' -> Enter, '\t' -> Tab, '\b' -> Backspace.
+  // Unsupported (non-ASCII) bytes are skipped. Returns true if anything was typed.
+  bool typeText(const String &text);
   void releaseAll();
 
   size_t pressedCount() const { return pressedCount_; }

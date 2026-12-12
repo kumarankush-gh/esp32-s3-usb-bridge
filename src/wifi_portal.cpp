@@ -28,6 +28,9 @@ void WifiPortal::loop(StatusState &status) {
     status.ip = WiFi.localIP().toString();
     status.ssid = WiFi.SSID();
     status.wifiMode = WifiModeState::StaReady;
+    // Modem sleep adds 100ms+ latency spikes, which makes the HTTP mouse path
+    // feel laggy. Keep the radio awake while serving control traffic.
+    if (WiFi.getSleep()) WiFi.setSleep(false);
     status.apActive = (WiFi.getMode() == WIFI_MODE_AP || WiFi.getMode() == WIFI_MODE_APSTA);
     staDisconnectedSinceMs_ = 0;
     applyMdns(status);
@@ -151,6 +154,7 @@ void WifiPortal::tryStaConnect(StatusState &status) {
   }
   WiFi.disconnect(false, false);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(savedSsid_.c_str(), savedPass_.c_str());
   connectStartedMs_ = millis();
   lastRetryMs_ = connectStartedMs_;

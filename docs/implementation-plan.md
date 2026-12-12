@@ -2,7 +2,8 @@
 
 This plan implements the project defined in `README.md` (SSOT). Do not duplicate requirements here.
 
-> **Status (2026-12-12):** Implemented. Mouse, media keys, control PIN and OTA are included.
+> **Status (2026-12-12):** Implemented through v0.3.0. Mouse, media keys, control PIN, OTA,
+> soft-keyboard text input and desktop pointer capture are included.
 > The planned WebSocket transport was replaced by HTTP POST JSON (see §4). Both PlatformIO
 > environments build; on-hardware validation remains pending (no board attached during development).
 
@@ -58,6 +59,8 @@ Design rules (kept):
 - `POST /api/ws/release` -> `{clientId}` (PIN)
 - `POST /api/ws/release_all` -> `{clientId, reason}` (PIN)
 - `POST /api/key` -> `{clientId, event:"down"|"up", code}` keyboard or media code (PIN)
+- `POST /api/text` -> `{clientId, text}` printable US-ASCII text for soft keyboards/paste;
+  `\n`/`\t`/`\b` map to Enter/Tab/Backspace; max 128 chars per request (PIN)
 - `POST /api/mouse/move` -> `{clientId, dx, dy, wheel, pan}` (PIN)
 - `POST /api/mouse/button` -> `{clientId, button, action:"down"|"up"|"click"}` (PIN)
 - `POST /api/capture_state` -> `{clientId, active}` (PIN)
@@ -73,19 +76,27 @@ request looks header-less and fails with `pin_required`.
 - **Status:** Wi-Fi mode/SSID/IP, controller, HID, mouse, media, device info (chip/uptime/heap/OTA)
 - **Wi-Fi config form** (PIN required)
 - **Control PIN** card (stored in browser localStorage)
-- **Click-to-capture box** for keyboard + real media keys
+- **Click-to-capture box** with a transparent text sink: physical key codes via `/api/key`,
+  IME/soft-keyboard text via `/api/text`
 - **Media buttons:** Vol -, Vol +, Mute, Play/Pause, Prev, Next
-- **Trackpad:** drag to move, tap to left-click, hold Left/Right/Middle for drags,
-  wheel buttons + mouse wheel, pointer-speed slider
+- **Trackpad:** desktop Pointer Lock (real mouse move/click/scroll, `Esc` to release); touch drag,
+  tap to left-click, hold Left/Right/Middle for drags, wheel buttons + mouse wheel, speed slider
 - **Release All Inputs** + Reconnect
 - **Reset:** Reset Session (release inputs + drop claim) and Factory Reset (erase Wi-Fi + reboot to AP)
 
 ### Browser input behavior
-- Keyboard only captured while the capture box is focused and a controller session exists.
-- `preventDefault()`/`stopPropagation()` while capturing.
+- Keyboard only captured while the capture text sink is focused and a controller session exists.
+- Physical keys: `preventDefault()`/`stopPropagation()`, then `/api/key` with
+  `KeyboardEvent.code`. IME events (`keyCode 229`, empty/`Unidentified` code) are **not**
+  prevented; `beforeinput`/`compositionend` forward characters to `/api/text`.
+- Pasted text is read from the clipboard event and normalized (`\r\n` -> `\n`).
 - `release_all` on capture blur, window blur, `visibilitychange`, `pagehide`, manual button.
-- Mouse moves are accumulated and sent at most every 40ms; large deltas are chunked by firmware.
+- Desktop pad: first click calls `requestPointerLock()` (with `unadjustedMovement`, plain retry);
+  `movementX`/`movementY` are coalesced per animation frame and re-flushed on request completion.
+  Physical buttons/wheel are forwarded while locked. If lock is unavailable, hold-and-drag remains.
+- Touch pad: drag deltas use `setPointerCapture`; a short tap (<350 ms, <8 px) sends a left click.
 - Presence refresh POSTs `/api/ws/claim` every 5s; server timeout is 15s.
+- `WiFi.setSleep(false)` once STA is connected (modem sleep adds 100 ms-class latency spikes).
 
 ## 4) HTTP protocol (replaces the planned WebSocket)
 
@@ -93,6 +104,7 @@ Request bodies (client -> ESP32):
 ```json
 {"clientId":"<uuid>","event":"down","code":"KeyA"}
 {"clientId":"<uuid>","event":"up","code":"KeyA"}
+{"clientId":"<uuid>","text":"Hello\n"}
 {"clientId":"<uuid>","reason":"manual"}
 {"clientId":"<uuid>","dx":12,"dy":-4,"wheel":1,"pan":0}
 {"clientId":"<uuid>","button":"left","action":"down"}
@@ -101,7 +113,8 @@ Request bodies (client -> ESP32):
 
 Responses: `{"ok":true,...}` on success; `{"ok":false,"error":"<code>"}` otherwise.
 Error codes include `pin_required`, `bad_pin`, `busy`, `bad_client_id`, `unsupported_code`,
-`bad_key_event`, `bad_mouse_button`, `bad_mouse_action`, `hid_not_ready`, `not_ready`.
+`bad_key_event`, `bad_mouse_button`, `bad_mouse_action`, `hid_not_ready`, `not_ready`,
+`empty_text`, `text_too_long`.
 
 Validation rules:
 - Declared `clientId` min length 8; only the claiming client may send input (`busy` otherwise).
@@ -112,6 +125,8 @@ Validation rules:
 ## 5) HID mapping (as built)
 - Keyboard: static US map for letters, digits, punctuation, whitespace, arrows, modifiers,
   F1-F12, Insert/Delete/Home/End/PageUp/PageDown, CapsLock, numpad, PrintScreen/ScrollLock/Pause.
+- Text: ASCII char -> key + Shift table for `/api/text`; per-key press/release delays; Shift is
+  released only if `typeText` pressed it. Unsupported bytes (non-ASCII/emoji) are skipped.
 - Media: `KeyboardEvent.code` -> USB consumer usage (volume/mute, transport, browser/launcher,
   brightness, sleep). One consumer usage at a time.
 - Mouse: relative X/Y/wheel/pan, 5 buttons (left/right/middle/back/forward), press/hold/click.
@@ -155,6 +170,8 @@ Code paths implemented; hardware checks still to be performed:
 - [ ] Saving Wi-Fi creds stores them and ESP32 connects to STA
 - [ ] Control page shows live status (Wi-Fi/controller/HID/mouse/media/device)
 - [ ] Click-to-capture box sends keydown/keyup (incl. modifiers/combos where OS allows)
+- [ ] Android soft keyboard opens and typed/pasted text reaches the target via `/api/text`
+- [ ] Desktop pad captures the pointer and moves smoothly without an edge; `Esc` releases
 - [ ] Trackpad moves pointer; tap clicks; hold buttons drag; wheel scrolls
 - [ ] Media buttons and real media keys change volume/playback
 - [ ] Second browser client is rejected as busy
@@ -167,6 +184,9 @@ Code paths implemented; hardware checks still to be performed:
 - Browser/OS may intercept some shortcuts before page capture.
 - US layout mapping only in v1 (no remapping UI).
 - Relative mouse only (no absolute positioning/touch mapping).
+- Soft-keyboard input is ASCII-only on a US layout; IME composition of non-Latin scripts is skipped.
+- Pointer Lock depends on browser support; blocked environments fall back to hold-and-drag.
+  The device serves plain HTTP, so browser policy for non-secure origins applies.
 - Soft PIN over plain HTTP; trusted LAN only, no TLS.
 - Some Android devices need powered OTG/hub for stable power.
 - OTA and AP/control credentials are compile-time defaults; change them per deployment.
@@ -174,6 +194,5 @@ Code paths implemented; hardware checks still to be performed:
 ## 11) Handoff notes
 - Build: `pio run` (both envs: `esp32-s3-devkitc-1`, `esp32-s3-ota`).
 - Flash over the UART/COM port; native USB is HID-only (CDC disabled).
-- Arduino IDE flat copy lives in `esp32_s3_keyboard_bridge/`; keep it in sync and do not add
-  a duplicate `main.cpp` there (the `.ino` provides `setup()`/`loop()`).
+- The repo is the source of truth; there is no tracked Arduino IDE flat copy.
 - Keep protocol strings and mappings centralized; update `README.md` and this plan with changes.

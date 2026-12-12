@@ -47,6 +47,49 @@ const HidKeyboard::MapEntry HidKeyboard::kMap[] = {
 
 const size_t HidKeyboard::kMapSize = sizeof(HidKeyboard::kMap) / sizeof(HidKeyboard::kMap[0]);
 
+namespace {
+// Printable US-layout ASCII -> key code. Used for soft-keyboard text input.
+struct CharEntry {
+  char c;
+  const char *code;
+  bool shift;
+};
+
+const CharEntry kCharMap[] = {
+  {' ', "Space", false},       {'\n', "Enter", false},        {'\t', "Tab", false},
+  {'\b', "Backspace", false},
+
+  {'`', "Backquote", false},   {'~', "Backquote", true},
+  {'1', "Digit1", false},      {'!', "Digit1", true},
+  {'2', "Digit2", false},      {'@', "Digit2", true},
+  {'3', "Digit3", false},      {'#', "Digit3", true},
+  {'4', "Digit4", false},      {'$', "Digit4", true},
+  {'5', "Digit5", false},      {'%', "Digit5", true},
+  {'6', "Digit6", false},      {'^', "Digit6", true},
+  {'7', "Digit7", false},      {'&', "Digit7", true},
+  {'8', "Digit8", false},      {'*', "Digit8", true},
+  {'9', "Digit9", false},      {'(', "Digit9", true},
+  {'0', "Digit0", false},      {')', "Digit0", true},
+  {'-', "Minus", false},       {'_', "Minus", true},
+  {'=', "Equal", false},       {'+', "Equal", true},
+  {'[', "BracketLeft", false}, {'{', "BracketLeft", true},
+  {']', "BracketRight", false},{'}', "BracketRight", true},
+  {'\\', "Backslash", false},  {'|', "Backslash", true},
+  {';', "Semicolon", false},   {':', "Semicolon", true},
+  {'\'', "Quote", false},      {'"', "Quote", true},
+  {',', "Comma", false},       {'<', "Comma", true},
+  {'.', "Period", false},      {'>', "Period", true},
+  {'/', "Slash", false},       {'?', "Slash", true},
+};
+
+const CharEntry *findChar(char c) {
+  for (size_t i = 0; i < sizeof(kCharMap) / sizeof(kCharMap[0]); ++i) {
+    if (kCharMap[i].c == c) return &kCharMap[i];
+  }
+  return nullptr;
+}
+}  // namespace
+
 void HidKeyboard::begin() {
   // Native USB HID only (CDC disabled by build flags). This makes the board
   // enumerate as a composite HID device (keyboard + mouse + media).
@@ -130,6 +173,54 @@ KeyActionResult HidKeyboard::releaseCode(const String &code) {
   r.changed = wasTracked;
   if (!r.ok) r.error = "release_failed";
   return r;
+}
+
+bool HidKeyboard::typeText(const String &text) {
+  if (!ready_) return false;
+
+  bool typed = false;
+  for (size_t i = 0; i < text.length(); ++i) {
+    char c = text[i];
+    const CharEntry *e = findChar(c);
+
+    String code;
+    bool needShift = false;
+    if (e) {
+      code = e->code;
+      needShift = e->shift;
+    } else if (c >= 'a' && c <= 'z') {
+      code = String("Key") + (char)(c - 'a' + 'A');
+    } else if (c >= 'A' && c <= 'Z') {
+      code = String("Key") + c;
+      needShift = true;
+    } else {
+      continue;  // non-ASCII / emoji: not representable on a US layout
+    }
+
+    // Only release Shift if this call pressed it, so a physically held Shift
+    // is not stolen from the user.
+    bool shiftAdded = false;
+    if (needShift) {
+      KeyActionResult sr = pressCode("ShiftLeft");
+      if (!sr.ok) continue;
+      shiftAdded = sr.changed;
+      delay(2);
+    }
+
+    KeyActionResult pr = pressCode(code);
+    if (pr.ok) {
+      delay(5);  // let the host poll the pressed report before releasing
+      releaseCode(code);
+      typed = true;
+    }
+
+    if (shiftAdded) {
+      delay(2);
+      releaseCode("ShiftLeft");
+    }
+    delay(5);
+  }
+  return typed;
 }
 
 void HidKeyboard::releaseAll() {

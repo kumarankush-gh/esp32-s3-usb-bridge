@@ -3,7 +3,7 @@
 #include <Arduino.h>
 
 namespace Config {
-constexpr const char *FIRMWARE_VERSION = "0.2.0";
+constexpr const char *FIRMWARE_VERSION = "0.3.0";
 constexpr const char *AP_SSID = "esp32 keyboard";
 constexpr const char *AP_PASS = "ankush007"; // WPA2 requires >=8 chars
 constexpr const char *MDNS_HOST = "esp32-kb";
